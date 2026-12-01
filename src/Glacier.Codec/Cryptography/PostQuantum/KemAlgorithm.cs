@@ -17,6 +17,15 @@ public enum KemAlgorithm : byte
     /// <summary>NIST Level 5 hybrid KEM (ML-KEM-1024 + X25519 via domain-separated SHA3-256).</summary>
     MlKem1024X25519 = 4,
 
+    /// <summary>Unstructured-lattice FrodoKEM-976-AES (NIST Level 3).</summary>
+    FrodoKem976Aes = 5,
+
+    /// <summary>Unstructured-lattice FrodoKEM-1344-AES (NIST Level 5).</summary>
+    FrodoKem1344Aes = 6,
+
+    /// <summary>Dual-PQC structured + unstructured lattice hybrid (ML-KEM-1024 + FrodoKEM-1344-AES).</summary>
+    MlKem1024FrodoKem1344 = 10,
+
     /// <summary>User-composed or classical-component <see cref="IKeyEncapsulationMechanism"/> without a built-in wire ID.</summary>
     CustomHybrid = 255
 }

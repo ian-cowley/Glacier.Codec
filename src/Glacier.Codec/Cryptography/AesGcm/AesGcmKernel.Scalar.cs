@@ -142,7 +142,7 @@ internal static class AesGcmKernelScalar
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SubWordBitsliced(byte b0, byte b1, byte b2, byte b3, out byte r0, out byte r1, out byte r2, out byte r3)
+    internal static void SubWordBitsliced(byte b0, byte b1, byte b2, byte b3, out byte r0, out byte r1, out byte r2, out byte r3)
     {
         uint x0 = (uint)((b0 & 1) | ((b1 & 1) << 1) | ((b2 & 1) << 2) | ((b3 & 1) << 3));
         uint x1 = (uint)(((b0 >> 1) & 1) | (((b1 >> 1) & 1) << 1) | (((b2 >> 1) & 1) << 2) | (((b3 >> 1) & 1) << 3));
@@ -162,7 +162,7 @@ internal static class AesGcmKernelScalar
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SubBytes16(Span<byte> s)
+    internal static void SubBytes16(Span<byte> s)
     {
         uint x0 = 0, x1 = 0, x2 = 0, x3 = 0, x4 = 0, x5 = 0, x6 = 0, x7 = 0;
         for (int i = 0; i < 16; i++)
@@ -195,7 +195,7 @@ internal static class AesGcmKernelScalar
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static byte Xtime(byte b)
+    internal static byte Xtime(byte b)
     {
         return (byte)((b << 1) ^ (0x1B & -(b >> 7)));
     }

@@ -334,4 +334,35 @@ public sealed class ConstantTimeTests
             },
             pairs: 1000);
     }
+
+    [Fact]
+    public void Dudect_FrodoKem976_Decapsulate_ValidVsTamperedCiphertext_IsConstantTime()
+    {
+        FrodoKem976Aes kem = FrodoKemEngine.FrodoKem976Aes;
+        byte[] pk = new byte[kem.PublicKeySizeInBytes];
+        byte[] sk = new byte[kem.SecretKeySizeInBytes];
+        kem.GenerateKeyPair(pk, sk);
+
+        byte[] validCt = new byte[kem.CiphertextSizeInBytes];
+        byte[] ssValid = new byte[kem.SharedSecretSizeInBytes];
+        kem.Encapsulate(pk, validCt, ssValid);
+
+        byte[] tamperedCt = (byte[])validCt.Clone();
+        tamperedCt[0] ^= 0xFF;
+        tamperedCt[kem.CiphertextSizeInBytes - 1] ^= 0x01;
+        byte[] ssOut = new byte[kem.SharedSecretSizeInBytes];
+
+        AssertConstantTime(
+            () =>
+            {
+                kem.Decapsulate(sk, validCt, ssOut);
+                s_sink = ssOut[0];
+            },
+            () =>
+            {
+                kem.Decapsulate(sk, tamperedCt, ssOut);
+                s_sink = ssOut[0];
+            },
+            pairs: 120);
+    }
 }

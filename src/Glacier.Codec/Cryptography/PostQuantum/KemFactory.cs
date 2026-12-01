@@ -15,7 +15,10 @@ public static class KemFactory
         KemAlgorithm.MlKem768,
         KemAlgorithm.MlKem1024,
         KemAlgorithm.XWing,
-        KemAlgorithm.MlKem1024X25519
+        KemAlgorithm.MlKem1024X25519,
+        KemAlgorithm.FrodoKem976Aes,
+        KemAlgorithm.FrodoKem1344Aes,
+        KemAlgorithm.MlKem1024FrodoKem1344
     ];
 
     /// <summary>All built-in KEM algorithms supported by <see cref="Create"/> (excludes <see cref="KemAlgorithm.CustomHybrid"/>).</summary>
@@ -48,6 +51,9 @@ public static class KemFactory
             KemAlgorithm.MlKem1024 => MlKemEngine.MlKem1024,
             KemAlgorithm.XWing => XWing.Instance,
             KemAlgorithm.MlKem1024X25519 => HybridKem.MlKem1024X25519,
+            KemAlgorithm.FrodoKem976Aes => FrodoKemEngine.FrodoKem976Aes,
+            KemAlgorithm.FrodoKem1344Aes => FrodoKemEngine.FrodoKem1344Aes,
+            KemAlgorithm.MlKem1024FrodoKem1344 => HybridKem.MlKem1024FrodoKem1344,
             _ => null
         };
 
@@ -89,6 +95,28 @@ public static class KemFactory
             trimmed.Equals("MlKem1024X25519", StringComparison.OrdinalIgnoreCase))
         {
             kem = HybridKem.MlKem1024X25519;
+            return true;
+        }
+
+        if (trimmed.Equals("FrodoKEM-976-AES", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("FrodoKem976Aes", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = FrodoKemEngine.FrodoKem976Aes;
+            return true;
+        }
+
+        if (trimmed.Equals("FrodoKEM-1344-AES", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("FrodoKem1344Aes", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = FrodoKemEngine.FrodoKem1344Aes;
+            return true;
+        }
+
+        if (trimmed.Equals("ML-KEM-1024+FrodoKEM-1344-AES", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("ML-KEM-1024+FrodoKEM-1344", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("MlKem1024FrodoKem1344", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HybridKem.MlKem1024FrodoKem1344;
             return true;
         }
 

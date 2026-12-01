@@ -25,6 +25,16 @@ public sealed class HybridKem : IKeyEncapsulationMechanism
         MlKemEngine.MlKem1024,
         X25519Kem.Instance);
 
+    /// <summary>
+    /// Built-in dual-PQC NIST Level 5 hybrid combining structured Module-LWE (ML-KEM-1024)
+    /// with unstructured LWE (FrodoKEM-1344-AES).
+    /// </summary>
+    public static HybridKem MlKem1024FrodoKem1344 { get; } = new(
+        KemAlgorithm.MlKem1024FrodoKem1344,
+        "ML-KEM-1024+FrodoKEM-1344-AES",
+        MlKemEngine.MlKem1024,
+        FrodoKemEngine.FrodoKem1344Aes);
+
     public IKeyEncapsulationMechanism Primary { get; }
     public IKeyEncapsulationMechanism Secondary { get; }
 
