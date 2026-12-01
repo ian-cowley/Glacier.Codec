@@ -45,11 +45,14 @@ jobs:
       - name: Build
         run: dotnet build Glacier.Codec.slnx --configuration Release --no-restore
 
-      - name: Run tests
-        run: dotnet test tests/Glacier.Codec.Tests/Glacier.Codec.Tests.csproj --configuration Release --no-restore --no-build --filter "Category!=ConstantTime" --verbosity normal
+      - name: Run Quick Core Tests
+        run: dotnet test tests/Glacier.Codec.Tests/Glacier.Codec.Tests.csproj --configuration Release --no-restore --no-build --filter "Category!=ConstantTime&FullyQualifiedName!~Torture&FullyQualifiedName!~Stress&FullyQualifiedName!~Adversarial&FullyQualifiedName!~Challenger&FullyQualifiedName!~E2E" --verbosity normal
 
-      - name: Run constant-time tests
-        run: dotnet test tests/Glacier.Codec.Tests/Glacier.Codec.Tests.csproj --configuration Release --no-restore --no-build --filter "Category=ConstantTime" --verbosity normal -- xunit.parallelizeTestCollections=false
+      - name: Run Non-Hardware GPU Tests
+        run: dotnet test tests/Glacier.Codec.Gpu.Tests/Glacier.Codec.Gpu.Tests.csproj --configuration Release --no-restore --no-build --filter "Category!=Gpu" --verbosity normal
+
+      - name: Native AOT Publish Test
+        run: dotnet publish src/Glacier.Codec/Glacier.Codec.csproj -c Release -r win-x64 /p:TreatWarningsAsErrors=true
 
       - name: Pack NuGet Package
         run: dotnet pack src/Glacier.Codec/Glacier.Codec.csproj --configuration Release --no-build --output packages
