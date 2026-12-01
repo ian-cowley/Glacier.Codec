@@ -46,6 +46,16 @@ dotnet run --project src/Glacier.Codec.Gpu.Cli/Glacier.Codec.Gpu.Cli.csproj -c R
 | X25519 ScalarMult | RFC 7748 | 185.0 us (5,405 op/s) | 0 B |
 | X-Wing Encapsulate | Hybrid PQC | 405.7 us (2,465 op/s) | 0 B |
 | X-Wing Decapsulate | Hybrid PQC | 417.4 us (2,396 op/s) | 0 B |
+| ML-KEM-1024 Encapsulate | FIPS 203 | 32.2 us (31,050 op/s) | 0 B |
+| ML-KEM-1024 Decapsulate | FIPS 203 | 46.4 us (21,575 op/s) | 0 B |
+| ML-KEM-1024+X25519 Encap / Decap | Hybrid L5 | 402.7 us / 227.6 us | 0 B |
+| FrodoKEM-976-AES Encap / Decap | Unstruct L3 | 979.3 us / 956.4 us | 0 B |
+| FrodoKEM-1344-AES Encap / Decap | Unstruct L5 | 1.50 ms / 1.48 ms | 0 B |
+| HQC-128 Encap / Decap | Code L1 | 265.5 us / 817.3 us | 0 B |
+| HQC-192 Encap / Decap | Code L3 | 666.0 us / 1.53 ms | 0 B |
+| HQC-256 Encap / Decap | Code L5 | 1.27 ms / 3.03 ms | 0 B |
+| ML-KEM-1024+FrodoKEM-1344 Encap / Decap | Dual-PQC | 1.54 ms / 1.48 ms | 0 B |
+| ML-KEM-1024+HQC-256 Encap / Decap | Dual-PQC | 1.32 ms / 3.20 ms | 0 B |
 | LZ4 Compress Block | 1 MB | 15.17 GB/s | 0 B |
 | LZ4 Decompress Block | 1 MB | 15.04 GB/s | 0 B |
 | Zstandard Compress Frame | 1 MB | 1.74 GB/s | 0 B |

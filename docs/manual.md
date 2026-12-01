@@ -201,6 +201,86 @@ XWing.EncapsulateSecret(xwKeys.PublicKey, xwCt, xwSecretA);
 xwKeys.Decapsulate(xwCt, xwSecretB);
 ```
 
+### 4.4 Crypto-Agility (`KemAlgorithm`, `KemFactory`, `KemKeyPair`)
+
+All KEM primitives implement `IKeyEncapsulationMechanism` with a stable `KemAlgorithm` wire identifier (`byte`), canonical `AlgorithmName`, and zero-reflection `KemFactory` lookup so wire protocols and storage envelopes can negotiate or upgrade algorithms without changing caller code:
+
+```csharp
+using Glacier.Codec.Cryptography.PostQuantum;
+
+KemAlgorithm negotiated = KemAlgorithm.MlKem1024Hqc256;
+using KemKeyPair recipient = KemFactory.CreateKeyPair(negotiated);
+
+byte[] ct = new byte[recipient.CiphertextSizeInBytes];
+byte[] ssSender = new byte[recipient.SharedSecretSizeInBytes];
+byte[] ssReceiver = new byte[recipient.SharedSecretSizeInBytes];
+
+IKeyEncapsulationMechanism kem = KemFactory.Create(negotiated);
+kem.Encapsulate(recipient.PublicKey, ct, ssSender);
+recipient.Decapsulate(ct, ssReceiver);
+```
+
+Resolve algorithms dynamically from configuration or protocol headers using `KemFactory.TryCreateByName("ML-KEM-1024+X25519", out var resolved)`.
+
+### 4.5 Composable Hybrid KEM (`HybridKem`)
+
+`HybridKem` combines any two `IKeyEncapsulationMechanism` instances with a streaming domain-separated SHA3-256 combiner over `ss1 || ss2 || ct1 || ct2 || SHA3-256(pk1 || pk2) || domainLabel` and zero steady-state heap allocation:
+
+- `HybridKem.MlKem1024X25519`: NIST Level 5 Module-LWE + classical X25519 (`1,600 B` pk, `3,232 B` sk, `1,600 B` ct, `32 B` ss).
+- `HybridKem.MlKem1024FrodoKem1344`: Dual-lattice hybrid pairing structured Module-LWE (`ML-KEM-1024`) with unstructured LWE (`FrodoKEM-1344-AES`).
+- `HybridKem.MlKem1024Hqc256`: Zero-shared-assumption hybrid pairing lattice (`ML-KEM-1024`) with code-based Quasi-Cyclic Syndrome Decoding (`HQC-256`).
+
+```csharp
+// Built-in Level 5 hybrid preset:
+using KemKeyPair kp = HybridKem.MlKem1024X25519.CreateKeyPair();
+
+// Or compose a custom domain-separated dual-assumption hybrid:
+var custom = KemFactory.Combine(
+    FrodoKemEngine.FrodoKem976Aes,
+    HqcEngine.Hqc192,
+    "MyApp.ArchiveKeyWrap.v1"u8);
+```
+
+### 4.6 Unstructured-Lattice KEM (`FrodoKemEngine`)
+
+`FrodoKem976Aes` (NIST Level 3, $n=976$) and `FrodoKem1344Aes` (NIST Level 5, $n=1344$) implement salted ISO/IEC 18033-2 FrodoKEM-AES using streaming row-batched AES-128 matrix expansion (`AES-NI` / `ARM64` / bitsliced scalar fallback) and `UnmanagedSlabPool` scratch:
+
+```csharp
+FrodoKem1344Aes frodo = FrodoKemEngine.FrodoKem1344Aes;
+using KemKeyPair kp = frodo.CreateKeyPair();
+byte[] ct = new byte[FrodoKem1344Aes.CiphertextBytes]; // 21,696 B
+byte[] ss = new byte[FrodoKem1344Aes.SharedSecretBytes]; // 32 B
+frodo.Encapsulate(kp.PublicKey, ct, ss);
+```
+
+### 4.7 Code-Based KEM (`HqcEngine`)
+
+`Hqc128` (Level 1), `Hqc192` (Level 3), and `Hqc256` (Level 5) implement NIST-selected Hamming Quasi-Cyclic (HQC) over $\mathbb{F}_2[X]/(X^n - 1)$ with `PCLMULQDQ` Karatsuba multiplication, constant-time Reed-Muller / Reed-Solomon decoding, and Fujisaki-Okamoto implicit rejection:
+
+```csharp
+Hqc256 hqc = HqcEngine.Hqc256;
+using KemKeyPair kp = hqc.CreateKeyPair();
+byte[] ct = new byte[Hqc256.CiphertextBytes]; // 14,421 B
+byte[] ss = new byte[Hqc256.SharedSecretBytes]; // 64 B
+hqc.Encapsulate(kp.PublicKey, ct, ss);
+```
+
+### 4.8 Post-Quantum KEM Selection Guide
+
+| Algorithm (`KemAlgorithm`) | Hardness Assumption | NIST Level | Public Key | Secret Key | Ciphertext | Shared Secret | Best Use Case |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| `MlKem768` | Module-LWE | 3 | 1,184 B | 2,400 B | 1,088 B | 32 B | Fast general-purpose PQC |
+| `MlKem1024` | Module-LWE | 5 | 1,568 B | 3,168 B | 1,568 B | 32 B | High-margin Module-LWE |
+| `XWing` | Module-LWE + ECDH | 3 + ECC | 1,216 B | 32 B | 1,120 B | 32 B | Compact hybrid TLS / tunnels |
+| `MlKem1024X25519` | Module-LWE + ECDH | 5 + ECC | 1,600 B | 3,232 B | 1,600 B | 32 B | Level 5 classical + PQC hybrid |
+| `FrodoKem976Aes` | Unstructured LWE | 3 | 15,632 B | 31,296 B | 15,792 B | 24 B | Conservative non-algebraic LWE |
+| `FrodoKem1344Aes` | Unstructured LWE | 5 | 21,520 B | 43,088 B | 21,696 B | 32 B | Archival unstructured LWE |
+| `Hqc128` / `Hqc192` / `Hqc256` | Quasi-Cyclic Syndrome Decoding | 1 / 3 / 5 | 2,249–7,245 B | 2,305–7,317 B | 4,433–14,421 B | 64 B | Non-lattice code-based backup |
+| `MlKem1024FrodoKem1344` | Module-LWE + Unstructured LWE | 5 + 5 | 23,088 B | 46,288 B | 23,264 B | 32 B | Dual-lattice long-term storage |
+| `MlKem1024Hqc256` | Module-LWE + QCSD | 5 + 5 | 8,813 B | 10,517 B | 15,989 B | 32 B | Zero shared assumption dual-PQC |
+
+See [examples/Glacier.Codec.PqcExamples/Program.cs](../examples/Glacier.Codec.PqcExamples/Program.cs) for a runnable end-to-end sample.
+
 ---
 
 ## 5. Compression Codecs

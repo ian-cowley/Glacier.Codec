@@ -8,10 +8,11 @@
 flowchart TD
     Caller["Caller Span&lt;byte&gt; API"] --> Arbiter["HardwareArbiter & CpuCapabilities"]
     Arbiter --> Aead["AEAD & KDF Engine\n(Aes256Gcm, Aes256GcmSiv, ChaCha20, CommittingAead, Argon2id)"]
-    Arbiter --> Pqc["KEM Engine\n(MlKem768, MlKem1024, X25519, XWing)"]
+    Arbiter --> Pqc["KEM Engine & Crypto-Agility\n(KemFactory, MlKem, FrodoKEM, HQC, X25519, XWing, HybridKem)"]
     Arbiter --> Hash["Hashing Engine\n(Blake3, Sha256, XxHash3, XxHash32)"]
     Arbiter --> Comp["Compression Engine\n(Lz4, Lz4Frame, Zstd)"]
     Aead --> Slab["UnmanagedSlabPool & SecureMemory\n(64B aligned, zero-wipe on dispose)"]
+    Pqc --> Slab
     Hash --> Slab
     Comp --> Slab
     Arbiter -. "Optional 64B batch / nonce search" .-> Gpu["Glacier.Codec.Gpu\n(CUDA Driver PTX & Direct3D 12 HLSL)"]
@@ -46,7 +47,10 @@ flowchart LR
 - **Bitsliced Scalar AES-256 (`AesGcmKernel.Scalar.cs`):** When hardware AES-NI / ARMv8 Crypto is unavailable or disabled, encryption computes algebraic $GF(2^8)$ inversion ($x^{254}$) and the FIPS 197 affine transform across 16 bytes in parallel registers with no S-box lookup tables.
 - **Tag-Before-Reveal Decryption:** `AesGcmParallelEngine` completes full GHASH tag verification in constant time (`CryptographicOperations.FixedTimeEquals`) across parallel segments (`>= 256 KB`) before decrypting into caller buffers; single-threaded decryption zeroes the destination buffer on tag mismatch.
 - **Stack-Allocated NTT Rings (`NttTransform`):** `MlKemEngine` stack-allocates 512-byte ring buffers ($256 \times 2$ bytes) and executes Montgomery modular reductions ($q = 3329$) in AVX-512 / AVX2 / scalar paths with branchless `KeccakSponge` sampling and branchless FIPS 203 FO implicit rejection.
-- **Statistical Timing Verification:** Constant-time primitives (`dudect` Welch *t*-tests) run in `Glacier.Codec.Tests`.
+- **Streaming Unstructured LWE (`FrodoKemEngine` & `FrodoAes128`):** `FrodoKEM-976-AES` and `FrodoKEM-1344-AES` expand matrix $A$ in 4-row stripes using pipelined `AES-NI` / `ARM64` / bitsliced scalar `FrodoAes128` and `Vector512<ushort>` / `Vector256<ushort>` matrix-vector products over rented `UnmanagedSlabPool` slabs (zero steady-state GC allocation, avoiding multi-megabyte matrix buffers).
+- **Constant-Time Code-Based HQC (`HqcEngine`, `HqcGf2x`, `HqcCoding`):** `HQC-128`, `HQC-192`, and `HQC-256` perform $\mathbb{F}_2[X]/(X^n - 1)$ polynomial multiplication via Karatsuba over `PCLMULQDQ` (or 4-bit windowed constant-time scalar fallback), paired with constant-time Reed-Muller (Fast Hadamard Transform) and shortened Reed-Solomon (Berlekamp ELP + Gao-Mateer additive FFT) decoding.
+- **Streaming Hybrid Combiner (`HybridKem`):** Combines any two `IKeyEncapsulationMechanism` primitives with a streaming `KeccakSponge` SHA3-256 combiner over `ss1 || ss2 || ct1 || ct2 || SHA3-256(pk1 || pk2) || domainLabel`, preserving IND-CCA2 implicit rejection and zero steady-state allocations.
+- **Statistical Timing Verification:** Constant-time primitives (`dudect` Welch *t*-tests covering ML-KEM, FrodoKEM, HQC, X25519, AES-GCM, and bitsliced scalar AES) run in `Glacier.Codec.Tests`.
 
 ## 5. BLAKE3 Tree Hashing & Compression Framing
 

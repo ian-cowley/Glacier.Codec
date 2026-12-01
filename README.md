@@ -57,7 +57,7 @@ int written = Lz4Codec.Compress(plaintext, compressed);
 
 - **Symmetric AEAD encryption:** Encrypt and verify payloads with `Aes256Gcm` / `Aes256GcmCipher` (NIST SP 800-38D), `Aes256GcmSiv` (RFC 8452 nonce-misuse resistant), `ChaCha20Poly1305` (RFC 8439), `XChaCha20Poly1305` (192-bit nonces), and BLAKE3 CMT-4 `CommittingAead`.
 - **Cryptographic & non-cryptographic hashes:** Hash one-shot spans or incremental streams with `Blake3Hasher` (standard, keyed MAC, and KDF context modes), `Sha256` / `Sha256Hasher`, `XxHash3` (64-bit and 128-bit), and `XxHash32`.
-- **Key derivation & post-quantum key exchange:** Derive password keys with `Argon2id` (RFC 9106), exchange keys with NIST FIPS 203 `MlKem768` / `MlKem1024`, `X25519` (RFC 7748), or hybrid `XWing`.
+- **Key derivation & post-quantum crypto-agility:** Derive password keys with `Argon2id` (RFC 9106), and negotiate post-quantum key exchange across structured lattices (`MlKem768` / `MlKem1024`), unstructured lattices (`FrodoKem976Aes` / `FrodoKem1344Aes`), code-based cryptography (`Hqc128` / `Hqc192` / `Hqc256`), classical `X25519`, `XWing`, and composable `HybridKem` presets (`MlKem1024X25519`, `MlKem1024FrodoKem1344`, `MlKem1024Hqc256`) via `KemAlgorithm` and `KemFactory`.
 - **Block & streaming compression:** Compress and decompress payloads with `Lz4Codec` / `Lz4FrameCodec` and RFC 8878 `ZstdCodec`, including reusable `IStreamingCompressor` and `IStreamingDecompressor` instances.
 - **Zero-allocation memory management:** Lease 64-byte aligned buffers from `UnmanagedSlabPool` and zero-wipe key material on disposal with `SecureMemory`.
 - **GPU single-block hashing & nonce search:** Run 64-byte batch hashing and 60-byte header nonce search on CUDA (`nvcuda.dll` / `libcuda.so.1`) or Windows Direct3D 12 via `Glacier.Codec.Gpu` and `Glacier.Codec.Gpu.Cli`.
@@ -78,15 +78,19 @@ Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370
 | `Aes256GcmSiv` Encrypt | 1 MB | 1.63 GB/s | 0 B | CPU AES-NI |
 | `ZstdCodec` Compress / Decompress | 1 MB frame | 1.74 GB/s / 1.44 GB/s | 0 B | CPU SIMD/FSE |
 | `MlKem768` KeyGen / Encap / Decap | FIPS 203 | 44.3 us / 47.4 us / 61.8 us | 0 B | CPU AVX-512 NTT |
+| `HybridKem.MlKem1024X25519` Encap / Decap | Hybrid L5 | 402.7 us / 227.6 us | 0 B | CPU AVX-512 + X25519 |
+| `FrodoKem1344Aes` Encap / Decap | Unstructured L5 | 1.50 ms / 1.48 ms | 0 B | CPU AES-NI + AVX-512 |
+| `Hqc256` Encap / Decap | Code-based L5 | 1.27 ms / 3.03 ms | 0 B | CPU PCLMULQDQ + RM/RS |
 | `GpuBlake3Engine` / `GpuSha256Engine` | Nonce search | 3,095.40 MH/s / 985.27 MH/s | Device | RTX 4060 CUDA |
 | `GpuD3D12Engine` BLAKE3 / SHA-256 | Nonce search | 1,845.02 MH/s / 304.56 MH/s | Device | Radeon 890M D3D12 |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for the complete 23-row CPU table, exact commands, and hardware topology.
+See [docs/benchmarks.md](docs/benchmarks.md) for the complete CPU table, exact commands, and hardware topology.
 
 ## Documentation
 
-- [User Manual](docs/manual.md) — Complete API reference and code examples for all codecs, hashes, KDF, KEMs, memory pools, and GPU CLI commands
-- [Architecture](docs/architecture.md) — Hardware capability tiering, slab pool lifecycle, BLAKE3 tree reduction, bitsliced AES fallback, and GPU shader pipeline
+- [User Manual](docs/manual.md) — Complete API reference and code examples for all codecs, hashes, KDF, PQC KEMs, crypto-agility, memory pools, and GPU CLI commands
+- [PQC Examples](examples/Glacier.Codec.PqcExamples/Program.cs) — Runnable crypto-agile wire envelope, composable `HybridKem`, `FrodoKEM`, and `HQC` examples
+- [Architecture](docs/architecture.md) — Hardware capability tiering, slab pool lifecycle, BLAKE3 tree reduction, bitsliced AES fallback, PQC kernels, and GPU shader pipeline
 - [Benchmarks](docs/benchmarks.md) — Reproducible CPU and GPU telemetry and workstation specs
 - [GPU Companion Package](src/Glacier.Codec.Gpu/README.md) — `Glacier.Codec.Gpu` package scope and backend notes
 

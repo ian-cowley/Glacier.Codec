@@ -60,9 +60,10 @@ public static class DirectBenchmarkRunner
         // 6. Argon2id RFC 9106
         RunArgon2idBenchmark();
 
-        // 7. ML-KEM FIPS 203 & Hybrid X-Wing / X25519
+        // 7. ML-KEM FIPS 203 & Hybrid X-Wing / X25519 / FrodoKEM / HQC
         RunMlKemBenchmark();
         RunXWingAndX25519Benchmark();
+        RunExtendedPqcBenchmark();
 
         // 8. LZ4 & Zstd Compression / Decompression
         RunCompressionBenchmark();
@@ -519,6 +520,63 @@ public static class DirectBenchmarkRunner
         status = allocPerOp == 0 ? "PASS" : "WARN";
         if (status != "PASS") s_allPassed = false;
         Console.WriteLine($"{"X-Wing Decapsulate",-36} | {"Hybrid PQC",-10} | {$"{usDecaps:F1} us ({iters / sw.Elapsed.TotalSeconds:F0} op/s)",-22} | {$"{allocPerOp} B",-10} | {status,-6}");
+    }
+
+    private static void RunExtendedPqcBenchmark()
+    {
+        BenchmarkKemPair(MlKemEngine.MlKem1024, "FIPS 203", 500);
+        BenchmarkKemPair(HybridKem.MlKem1024X25519, "Hybrid L5", 500);
+        BenchmarkKemPair(FrodoKemEngine.FrodoKem976Aes, "Unstruct L3", 20);
+        BenchmarkKemPair(FrodoKemEngine.FrodoKem1344Aes, "Unstruct L5", 10);
+        BenchmarkKemPair(HqcEngine.Hqc128, "Code L1", 200);
+        BenchmarkKemPair(HqcEngine.Hqc192, "Code L3", 100);
+        BenchmarkKemPair(HqcEngine.Hqc256, "Code L5", 50);
+        BenchmarkKemPair(HybridKem.MlKem1024FrodoKem1344, "Dual-PQC", 10);
+        BenchmarkKemPair(HybridKem.MlKem1024Hqc256, "Dual-PQC", 50);
+    }
+
+    private static void BenchmarkKemPair(IKeyEncapsulationMechanism kem, string spec, int iters)
+    {
+        byte[] pk = new byte[kem.PublicKeySizeInBytes];
+        byte[] sk = new byte[kem.SecretKeySizeInBytes];
+        byte[] ct = new byte[kem.CiphertextSizeInBytes];
+        byte[] ss = new byte[kem.SharedSecretSizeInBytes];
+        kem.GenerateKeyPair(pk, sk);
+
+        // Warmup JIT & slab pool
+        kem.Encapsulate(pk, ct, ss);
+        kem.Decapsulate(sk, ct, ss);
+
+        var sw = new Stopwatch();
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        sw.Restart();
+        for (int i = 0; i < iters; i++) kem.Encapsulate(pk, ct, ss);
+        sw.Stop();
+        long allocEnc = (GC.GetAllocatedBytesForCurrentThread() - allocBefore) / iters;
+        double usEnc = (sw.Elapsed.TotalMilliseconds * 1000.0) / iters;
+        string statusEnc = allocEnc == 0 ? "PASS" : "WARN";
+        if (statusEnc != "PASS") s_allPassed = false;
+        Console.WriteLine($"{$"{kem.AlgorithmName} Encap",-36} | {spec,-10} | {FormatKemRate(usEnc, iters / sw.Elapsed.TotalSeconds),-22} | {$"{allocEnc} B",-10} | {statusEnc,-6}");
+
+        allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        sw.Restart();
+        for (int i = 0; i < iters; i++) kem.Decapsulate(sk, ct, ss);
+        sw.Stop();
+        long allocDec = (GC.GetAllocatedBytesForCurrentThread() - allocBefore) / iters;
+        double usDec = (sw.Elapsed.TotalMilliseconds * 1000.0) / iters;
+        string statusDec = allocDec == 0 ? "PASS" : "WARN";
+        if (statusDec != "PASS") s_allPassed = false;
+        Console.WriteLine($"{$"{kem.AlgorithmName} Decap",-36} | {spec,-10} | {FormatKemRate(usDec, iters / sw.Elapsed.TotalSeconds),-22} | {$"{allocDec} B",-10} | {statusDec,-6}");
+    }
+
+    private static string FormatKemRate(double us, double opsPerSec)
+    {
+        if (us >= 1000.0)
+        {
+            return $"{us / 1000.0:F2} ms ({opsPerSec:F0} op/s)";
+        }
+        return $"{us:F1} us ({opsPerSec:F0} op/s)";
     }
 
     private static void RunCompressionBenchmark()

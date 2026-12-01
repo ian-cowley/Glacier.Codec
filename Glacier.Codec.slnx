@@ -11,4 +11,7 @@
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/Glacier.Codec.Benchmarks/Glacier.Codec.Benchmarks.csproj" />
   </Folder>
+  <Folder Name="/examples/">
+    <Project Path="examples/Glacier.Codec.PqcExamples/Glacier.Codec.PqcExamples.csproj" />
+  </Folder>
 </Solution>
