@@ -13,6 +13,8 @@ public sealed class MlKem1024 : MlKemEngine
     public const int CiphertextBytes = 1568;
     public const int SharedSecretBytes = 32;
 
+    public override KemAlgorithm Algorithm => KemAlgorithm.MlKem1024;
+    public override string AlgorithmName => "ML-KEM-1024";
     public override int PublicKeySizeInBytes => PublicKeyBytes;
     public override int SecretKeySizeInBytes => SecretKeyBytes;
     public override int CiphertextSizeInBytes => CiphertextBytes;

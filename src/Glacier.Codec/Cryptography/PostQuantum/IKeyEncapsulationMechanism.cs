@@ -3,10 +3,16 @@ namespace Glacier.Codec.Cryptography.PostQuantum;
 using System;
 
 /// <summary>
-/// Post-quantum Key Encapsulation Mechanism (KEM) contract (FIPS 203 ML-KEM).
+/// Post-quantum Key Encapsulation Mechanism (KEM) contract.
 /// </summary>
 public interface IKeyEncapsulationMechanism
 {
+    /// <summary>Stable crypto-agility identifier for wire negotiation and <see cref="KemFactory"/>.</summary>
+    KemAlgorithm Algorithm => KemAlgorithm.CustomHybrid;
+
+    /// <summary>Canonical human-readable algorithm name (e.g. "ML-KEM-1024", "X-Wing").</summary>
+    string AlgorithmName => Algorithm.ToString();
+
     /// <summary>Public key size in bytes.</summary>
     int PublicKeySizeInBytes { get; }
 

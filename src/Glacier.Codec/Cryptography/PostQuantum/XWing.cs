@@ -22,6 +22,8 @@ public sealed class XWing : IKeyEncapsulationMechanism, IDisposable
 
     public static XWing Instance { get; } = new();
 
+    public KemAlgorithm Algorithm => KemAlgorithm.XWing;
+    public string AlgorithmName => "X-Wing";
     public int PublicKeySizeInBytes => PublicKeyBytes;
     public int SecretKeySizeInBytes => SecretKeyBytes;
     public int CiphertextSizeInBytes => CiphertextBytes;

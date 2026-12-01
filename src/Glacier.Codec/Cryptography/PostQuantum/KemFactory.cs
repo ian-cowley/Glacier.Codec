@@ -1,0 +1,105 @@
+namespace Glacier.Codec.Cryptography.PostQuantum;
+
+using System;
+using System.Diagnostics.CodeAnalysis;
+using Glacier.Codec.Memory;
+
+/// <summary>
+/// Zero-reflection, Native AOT-compatible factory and registry for <see cref="IKeyEncapsulationMechanism"/> instances.
+/// Enables wire-protocol crypto-agility across built-in post-quantum and hybrid KEMs.
+/// </summary>
+public static class KemFactory
+{
+    private static readonly KemAlgorithm[] s_supportedAlgorithms =
+    [
+        KemAlgorithm.MlKem768,
+        KemAlgorithm.MlKem1024,
+        KemAlgorithm.XWing
+    ];
+
+    /// <summary>All built-in KEM algorithms supported by <see cref="Create"/> (excludes <see cref="KemAlgorithm.CustomHybrid"/>).</summary>
+    public static ReadOnlySpan<KemAlgorithm> SupportedAlgorithms => s_supportedAlgorithms;
+
+    /// <summary>Resolves a singleton <see cref="IKeyEncapsulationMechanism"/> for the specified <paramref name="algorithm"/>.</summary>
+    public static IKeyEncapsulationMechanism Create(KemAlgorithm algorithm)
+    {
+        if (!TryCreate(algorithm, out IKeyEncapsulationMechanism? kem))
+        {
+            throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom KEM algorithm: {algorithm}.");
+        }
+
+        return kem;
+    }
+
+    /// <summary>Attempts to resolve a singleton <see cref="IKeyEncapsulationMechanism"/> for <paramref name="algorithm"/>.</summary>
+    public static bool TryCreate(KemAlgorithm algorithm, [NotNullWhen(true)] out IKeyEncapsulationMechanism? kem)
+    {
+        kem = algorithm switch
+        {
+            KemAlgorithm.MlKem768 => MlKemEngine.MlKem768,
+            KemAlgorithm.MlKem1024 => MlKemEngine.MlKem1024,
+            KemAlgorithm.XWing => XWing.Instance,
+            _ => null
+        };
+
+        return kem is not null;
+    }
+
+    /// <summary>Attempts to resolve a built-in <see cref="IKeyEncapsulationMechanism"/> by canonical name (case-insensitive).</summary>
+    public static bool TryCreateByName(string? algorithmName, [NotNullWhen(true)] out IKeyEncapsulationMechanism? kem)
+    {
+        if (string.IsNullOrWhiteSpace(algorithmName))
+        {
+            kem = null;
+            return false;
+        }
+
+        string trimmed = algorithmName.Trim();
+        if (trimmed.Equals("ML-KEM-768", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("MlKem768", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = MlKemEngine.MlKem768;
+            return true;
+        }
+
+        if (trimmed.Equals("ML-KEM-1024", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("MlKem1024", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = MlKemEngine.MlKem1024;
+            return true;
+        }
+
+        if (trimmed.Equals("X-Wing", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("XWing", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = XWing.Instance;
+            return true;
+        }
+
+        kem = null;
+        return false;
+    }
+
+    /// <summary>Generates a <see cref="KemKeyPair"/> backed by <see cref="SecureMemory"/> for <paramref name="algorithm"/>.</summary>
+    public static KemKeyPair CreateKeyPair(KemAlgorithm algorithm)
+        => CreateKeyPair(Create(algorithm));
+
+    /// <summary>Generates a <see cref="KemKeyPair"/> backed by <see cref="SecureMemory"/> for <paramref name="kem"/>.</summary>
+    public static KemKeyPair CreateKeyPair(IKeyEncapsulationMechanism kem)
+    {
+        ArgumentNullException.ThrowIfNull(kem);
+
+        var sk = new SecureMemory(kem.SecretKeySizeInBytes);
+        try
+        {
+            byte[] pk = new byte[kem.PublicKeySizeInBytes];
+            kem.GenerateKeyPair(pk, sk.Span);
+            return new KemKeyPair(kem, pk, sk);
+        }
+        catch
+        {
+            sk.Dispose();
+            throw;
+        }
+    }
+}

@@ -24,6 +24,8 @@ public abstract class MlKemEngine : IKeyEncapsulationMechanism, IDisposable
     public int Du { get; }
     public int Dv { get; }
 
+    public abstract KemAlgorithm Algorithm { get; }
+    public abstract string AlgorithmName { get; }
     public abstract int PublicKeySizeInBytes { get; }
     public abstract int SecretKeySizeInBytes { get; }
     public abstract int CiphertextSizeInBytes { get; }
