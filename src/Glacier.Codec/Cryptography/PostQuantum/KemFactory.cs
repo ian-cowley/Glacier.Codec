@@ -18,7 +18,11 @@ public static class KemFactory
         KemAlgorithm.MlKem1024X25519,
         KemAlgorithm.FrodoKem976Aes,
         KemAlgorithm.FrodoKem1344Aes,
-        KemAlgorithm.MlKem1024FrodoKem1344
+        KemAlgorithm.Hqc128,
+        KemAlgorithm.Hqc192,
+        KemAlgorithm.Hqc256,
+        KemAlgorithm.MlKem1024FrodoKem1344,
+        KemAlgorithm.MlKem1024Hqc256
     ];
 
     /// <summary>All built-in KEM algorithms supported by <see cref="Create"/> (excludes <see cref="KemAlgorithm.CustomHybrid"/>).</summary>
@@ -53,7 +57,11 @@ public static class KemFactory
             KemAlgorithm.MlKem1024X25519 => HybridKem.MlKem1024X25519,
             KemAlgorithm.FrodoKem976Aes => FrodoKemEngine.FrodoKem976Aes,
             KemAlgorithm.FrodoKem1344Aes => FrodoKemEngine.FrodoKem1344Aes,
+            KemAlgorithm.Hqc128 => HqcEngine.Hqc128,
+            KemAlgorithm.Hqc192 => HqcEngine.Hqc192,
+            KemAlgorithm.Hqc256 => HqcEngine.Hqc256,
             KemAlgorithm.MlKem1024FrodoKem1344 => HybridKem.MlKem1024FrodoKem1344,
+            KemAlgorithm.MlKem1024Hqc256 => HybridKem.MlKem1024Hqc256,
             _ => null
         };
 
@@ -112,11 +120,39 @@ public static class KemFactory
             return true;
         }
 
+        if (trimmed.Equals("HQC-128", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("Hqc128", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HqcEngine.Hqc128;
+            return true;
+        }
+
+        if (trimmed.Equals("HQC-192", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("Hqc192", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HqcEngine.Hqc192;
+            return true;
+        }
+
+        if (trimmed.Equals("HQC-256", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("Hqc256", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HqcEngine.Hqc256;
+            return true;
+        }
+
         if (trimmed.Equals("ML-KEM-1024+FrodoKEM-1344-AES", StringComparison.OrdinalIgnoreCase) ||
             trimmed.Equals("ML-KEM-1024+FrodoKEM-1344", StringComparison.OrdinalIgnoreCase) ||
             trimmed.Equals("MlKem1024FrodoKem1344", StringComparison.OrdinalIgnoreCase))
         {
             kem = HybridKem.MlKem1024FrodoKem1344;
+            return true;
+        }
+
+        if (trimmed.Equals("ML-KEM-1024+HQC-256", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("MlKem1024Hqc256", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HybridKem.MlKem1024Hqc256;
             return true;
         }
 

@@ -35,6 +35,16 @@ public sealed class HybridKem : IKeyEncapsulationMechanism
         MlKemEngine.MlKem1024,
         FrodoKemEngine.FrodoKem1344Aes);
 
+    /// <summary>
+    /// Built-in dual-PQC NIST Level 5 hybrid combining Module-LWE (ML-KEM-1024)
+    /// with code-based Quasi-Cyclic Syndrome Decoding (HQC-256) for zero common mathematical assumptions.
+    /// </summary>
+    public static HybridKem MlKem1024Hqc256 { get; } = new(
+        KemAlgorithm.MlKem1024Hqc256,
+        "ML-KEM-1024+HQC-256",
+        MlKemEngine.MlKem1024,
+        HqcEngine.Hqc256);
+
     public IKeyEncapsulationMechanism Primary { get; }
     public IKeyEncapsulationMechanism Secondary { get; }
 
