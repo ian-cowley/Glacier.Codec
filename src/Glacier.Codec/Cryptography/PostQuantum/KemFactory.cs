@@ -14,11 +14,19 @@ public static class KemFactory
     [
         KemAlgorithm.MlKem768,
         KemAlgorithm.MlKem1024,
-        KemAlgorithm.XWing
+        KemAlgorithm.XWing,
+        KemAlgorithm.MlKem1024X25519
     ];
 
     /// <summary>All built-in KEM algorithms supported by <see cref="Create"/> (excludes <see cref="KemAlgorithm.CustomHybrid"/>).</summary>
     public static ReadOnlySpan<KemAlgorithm> SupportedAlgorithms => s_supportedAlgorithms;
+
+    /// <summary>Composes two KEMs into a single hybrid <see cref="HybridKem"/>.</summary>
+    public static HybridKem Combine(
+        IKeyEncapsulationMechanism primary,
+        IKeyEncapsulationMechanism secondary,
+        ReadOnlySpan<byte> domainLabel = default)
+        => new(primary, secondary, domainLabel);
 
     /// <summary>Resolves a singleton <see cref="IKeyEncapsulationMechanism"/> for the specified <paramref name="algorithm"/>.</summary>
     public static IKeyEncapsulationMechanism Create(KemAlgorithm algorithm)
@@ -39,6 +47,7 @@ public static class KemFactory
             KemAlgorithm.MlKem768 => MlKemEngine.MlKem768,
             KemAlgorithm.MlKem1024 => MlKemEngine.MlKem1024,
             KemAlgorithm.XWing => XWing.Instance,
+            KemAlgorithm.MlKem1024X25519 => HybridKem.MlKem1024X25519,
             _ => null
         };
 
@@ -73,6 +82,13 @@ public static class KemFactory
             trimmed.Equals("XWing", StringComparison.OrdinalIgnoreCase))
         {
             kem = XWing.Instance;
+            return true;
+        }
+
+        if (trimmed.Equals("ML-KEM-1024+X25519", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("MlKem1024X25519", StringComparison.OrdinalIgnoreCase))
+        {
+            kem = HybridKem.MlKem1024X25519;
             return true;
         }
 

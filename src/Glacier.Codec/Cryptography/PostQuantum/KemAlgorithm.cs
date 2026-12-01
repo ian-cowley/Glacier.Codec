@@ -14,6 +14,9 @@ public enum KemAlgorithm : byte
     /// <summary>X-Wing hybrid KEM (ML-KEM-768 + X25519 via SHA3-256).</summary>
     XWing = 3,
 
+    /// <summary>NIST Level 5 hybrid KEM (ML-KEM-1024 + X25519 via domain-separated SHA3-256).</summary>
+    MlKem1024X25519 = 4,
+
     /// <summary>User-composed or classical-component <see cref="IKeyEncapsulationMechanism"/> without a built-in wire ID.</summary>
     CustomHybrid = 255
 }
