@@ -56,11 +56,37 @@ int written = Lz4Codec.Compress(plaintext, compressed);
 ## What You Can Do
 
 - **Symmetric AEAD encryption:** Encrypt and verify payloads with `Aes256Gcm` / `Aes256GcmCipher` (NIST SP 800-38D), `Aes256GcmSiv` (RFC 8452 nonce-misuse resistant), `ChaCha20Poly1305` (RFC 8439), `XChaCha20Poly1305` (192-bit nonces), and BLAKE3 CMT-4 `CommittingAead`.
+- **Multi-recipient PQC envelope (`GlacierEnvelope`):** Seal and stream-decrypt `.gpqc` v1 envelopes combining dual-PQC KEMs (`MlKem1024Hqc256` default), RFC 9106 `Argon2id` passphrase slots, and BLAKE3 CMT-4 key-committing chunked AEAD with `HeaderMac` binding, `RewrapRecipients`, and `RotateDataKey`.
 - **Cryptographic & non-cryptographic hashes:** Hash one-shot spans or incremental streams with `Blake3Hasher` (standard, keyed MAC, and KDF context modes), `Sha256` / `Sha256Hasher`, `XxHash3` (64-bit and 128-bit), and `XxHash32`.
 - **Key derivation & post-quantum crypto-agility:** Derive password keys with `Argon2id` (RFC 9106), and negotiate post-quantum key exchange across structured lattices (`MlKem768` / `MlKem1024`), unstructured lattices (`FrodoKem976Aes` / `FrodoKem1344Aes`), code-based cryptography (`Hqc128` / `Hqc192` / `Hqc256`), classical `X25519`, `XWing`, and composable `HybridKem` presets (`MlKem1024X25519`, `MlKem1024FrodoKem1344`, `MlKem1024Hqc256`) via `KemAlgorithm` and `KemFactory`.
 - **Block & streaming compression:** Compress and decompress payloads with `Lz4Codec` / `Lz4FrameCodec` and RFC 8878 `ZstdCodec`, including reusable `IStreamingCompressor` and `IStreamingDecompressor` instances.
 - **Zero-allocation memory management:** Lease 64-byte aligned buffers from `UnmanagedSlabPool` and zero-wipe key material on disposal with `SecureMemory`.
 - **GPU single-block hashing & nonce search:** Run 64-byte batch hashing and 60-byte header nonce search on CUDA (`nvcuda.dll` / `libcuda.so.1`) or Windows Direct3D 12 via `Glacier.Codec.Gpu` and `Glacier.Codec.Gpu.Cli`.
+
+## GlacierEnvelope (`.gpqc` v1)
+
+`GlacierEnvelope` (`Glacier.Codec.Cryptography.Envelope`) provides a streaming, multi-recipient, key-committing post-quantum envelope format:
+
+- **Dual-PQC + Memory-Hard Slots:** Defaults to `KemAlgorithm.MlKem1024Hqc256` (ML-KEM-1024 + HQC-256) alongside RFC 9106 `Argon2id` passphrase slots (`>= 64 MiB`, `>= 3` passes enforced in production).
+- **CMT-4 Chunked Streaming:** Encrypts 4 KiB–4 MiB chunks with BLAKE3 CMT-4 `CommittingAeadCipher` (`Aes256GcmSiv` default), domain-separated `HeaderMac`, tag-before-release staging in `SecureMemory`, and oracle-free error handling.
+- **Rotation Primitives:** `RewrapRecipients` updates recipient access under the existing DEK; `RotateDataKey` generates a fresh DEK and `EnvelopeId` and re-encrypts the stream.
+
+```csharp
+using Glacier.Codec.Cryptography.Envelope;
+using Glacier.Codec.Cryptography.PostQuantum;
+
+using KemKeyPair kp = GlacierEnvelope.CreateKeyPair(); // KemAlgorithm.MlKem1024Hqc256
+using var recipients = new EnvelopeRecipientSet()
+    .AddKem(in kp)
+    .AddPassphrase("correct horse battery staple".AsSpan());
+
+byte[] sealedBytes = GlacierEnvelope.Encrypt("classified payload"u8, recipients, "doc-v1"u8);
+
+using var creds = new EnvelopeCredentialSet().AddKem(in kp);
+byte[] plaintext = GlacierEnvelope.Decrypt(sealedBytes, creds, "doc-v1"u8);
+```
+
+See the full wire format and security model in [docs/envelope-spec.md](docs/envelope-spec.md).
 
 ## Platform & Compatibility
 
@@ -88,6 +114,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete CPU table, exact c
 
 ## Documentation
 
+- [GlacierEnvelope Specification](docs/envelope-spec.md) — `.gpqc` v1 binary wire format, key schedule, CMT-4 chunked streaming, and rotation semantics
 - [User Manual](docs/manual.md) — Complete API reference and code examples for all codecs, hashes, KDF, PQC KEMs, crypto-agility, memory pools, and GPU CLI commands
 - [PQC Examples](examples/Glacier.Codec.PqcExamples/Program.cs) — Runnable crypto-agile wire envelope, composable `HybridKem`, `FrodoKEM`, and `HQC` examples
 - [Architecture](docs/architecture.md) — Hardware capability tiering, slab pool lifecycle, BLAKE3 tree reduction, bitsliced AES fallback, PQC kernels, and GPU shader pipeline
