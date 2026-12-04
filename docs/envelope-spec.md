@@ -297,13 +297,13 @@ All public types reside in `Glacier.Codec.Cryptography.Envelope`, fully Native A
 
 ---
 
-## 7. Future Extensibility Hook (Item #2: ML-DSA / SLH-DSA Signatures)
+## 7. Embedded Post-Quantum Signature Trailer (`"GSIG"`, Active in v1.5.0)
 
-To prepare cleanly for Item #2 without weakening v1:
-- `EnvelopeFlags.HasSignatureTrailer = 0x0001` is reserved in `FixedHeader.Flags`.
-- In v1, encoders write `Flags = 0`, and decoders fail-closed on `Flags != 0`.
-- When Item #2 adds embedded post-quantum signatures (`ML-DSA-65`, `ML-DSA-87`, `SLH-DSA`):
-  - A trailer immediately follows the final `ChunkFrame`:
-    `TrailerMagic("GSIG")[4] || TrailerVersion(1)[1] || SigAlgorithm[1] || SignerKeyId[32] || SigLen(LE32)[4] || SignatureBytes[SigLen]` (`SigLen <= 65536`).
-  - The signature signs `BLAKE3("Glacier.Envelope.v1.SignatureTranscript" || HeaderMac[32] || ChunkTranscriptDigest[32])`, where `ChunkTranscriptDigest` is a running BLAKE3 hash over all chunk headers, nonces, ciphertexts, and tags.
-  - Because `Flags` is covered by `ImmutableHeaderParams`, `HeaderMac`, `WrapAad`, and every chunk's `HeaderAadDigest`, an attacker cannot strip or inject `HasSignatureTrailer` without breaking authentication.
+Activated in `Glacier.Codec` v1.5.0 (preserving 100% backward compatibility with `Flags = 0` unsigned envelopes):
+- `EnvelopeFlags.HasSignatureTrailer = 0x0001` signals an embedded post-quantum `"GSIG"` trailer immediately following the final `ChunkFrame`. Unknown flag bits `(flags & ~0x0001) != 0` remain fail-closed (`CryptographicException`).
+- Supported wire algorithms: built-in NIST FIPS 204 `ML-DSA` (`MlDsa65`, `MlDsa87`), NIST FIPS 205 `SLH-DSA` (`SlhDsaShake128f`, `SlhDsaShake256f`, `SlhDsaShake256s`), and CNSA 2.0 hybrid `MlDsa87SlhDsaShake256s` (`CustomHybrid = 255` is rejected on wire headers).
+- Trailer wire layout:
+  `TrailerMagic("GSIG")[4] || TrailerVersion(1)[1] || SigAlgorithm[1] || SignerKeyId[32] || SigLen(LE32)[4] || SignatureBytes[SigLen]` (`SigLen <= 65536`, fixed overhead `42 B`, total `<= 65578 B`).
+- The signature signs `BLAKE3("Glacier.Envelope.v1.SignatureTranscript" || HeaderMac[32] || ChunkTranscriptDigest[32])` with pure context `"Glacier.Envelope.v1.Sig"u8`, where `ChunkTranscriptDigest` is initialized with `"Glacier.Envelope.v1.ChunkTranscript"u8 || HeaderMac[32]` and absorbs every chunk's index, flags, plaintext length, deterministic nonce, ciphertext, and tag.
+- Because `Flags` is covered by `ImmutableHeaderParams`, `HeaderMac`, `WrapAad`, and every chunk's `HeaderAadDigest`, an attacker cannot strip, downgrade, or inject `HasSignatureTrailer` without breaking authentication.
+- See [pqc-signatures-spec.md](pqc-signatures-spec.md) for full `VerifySignature`, fail-closed policy, `RewrapRecipients` refusal, and `RotateDataKey` re-signing rules.

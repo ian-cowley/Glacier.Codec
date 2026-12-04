@@ -43,6 +43,7 @@ internal static class EnvelopeHeaderCodec
     {
         public byte[] FixedHeader = new byte[EnvelopeConstants.FixedHeaderSize];
         public byte[] ImmutableHeaderParams = new byte[EnvelopeConstants.ImmutableHeaderParamsSize];
+        public EnvelopeFlags Flags;
         public CommittingAeadAlgorithm AeadAlgorithm;
         public int ChunkSize;
         public byte[] EnvelopeId = new byte[EnvelopeConstants.EnvelopeIdSize];
@@ -78,7 +79,7 @@ internal static class EnvelopeHeaderCodec
 
             return new EnvelopeHeaderInfo(
                 EnvelopeConstants.CurrentVersion,
-                EnvelopeFlags.None,
+                Flags,
                 AeadAlgorithm,
                 ChunkSize,
                 EnvelopeId.ToArray(),
@@ -144,7 +145,10 @@ internal static class EnvelopeHeaderCodec
         fixedHeader.Clear();
         EnvelopeConstants.Magic.CopyTo(fixedHeader.Slice(0, 4));
         BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(4, 2), EnvelopeConstants.CurrentVersion);
-        BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(6, 2), (ushort)EnvelopeFlags.None);
+        EnvelopeFlags flags = options.SigningCredentials is not null
+            ? EnvelopeFlags.HasSignatureTrailer
+            : EnvelopeFlags.None;
+        BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(6, 2), (ushort)flags);
         fixedHeader[8] = (byte)options.AeadAlgorithm;
         // 9..11 Reserved1 = 0
         BinaryPrimitives.WriteUInt32LittleEndian(fixedHeader.Slice(12, 4), (uint)options.ChunkSize);
@@ -849,8 +853,10 @@ internal static class EnvelopeHeaderCodec
             throw EnvelopeConstants.CreateAuthException();
 
         ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(fh.Slice(6, 2));
-        if (flags != (ushort)EnvelopeFlags.None)
+        const ushort knownFlagsMask = (ushort)EnvelopeFlags.HasSignatureTrailer;
+        if ((flags & ~knownFlagsMask) != 0)
             throw EnvelopeConstants.CreateAuthException();
+        header.Flags = (EnvelopeFlags)flags;
 
         byte aeadByte = fh[8];
         if (!Enum.IsDefined((CommittingAeadAlgorithm)aeadByte))

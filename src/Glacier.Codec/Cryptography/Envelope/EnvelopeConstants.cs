@@ -78,6 +78,24 @@ public static class EnvelopeConstants
     /// <summary>Default dual-PQC hybrid KEM (CNSA 2.0 ML-KEM-1024 + code-based HQC-256).</summary>
     public const KemAlgorithm DefaultKemAlgorithm = KemAlgorithm.MlKem1024Hqc256;
 
+    /// <summary>Default dual-assumption L5 PQC hybrid signature algorithm (ML-DSA-87 + SLH-DSA-SHAKE-256s).</summary>
+    public const SignatureAlgorithm DefaultSignatureAlgorithm = SignatureAlgorithm.MlDsa87SlhDsaShake256s;
+
+    /// <summary>4-byte trailer magic (<c>"GSIG"</c>) for signed GlacierEnvelope v1 trailers.</summary>
+    internal static ReadOnlySpan<byte> SignatureTrailerMagic => "GSIG"u8;
+
+    /// <summary>Current trailer format version.</summary>
+    public const byte SignatureTrailerVersion = 1;
+
+    /// <summary>Fixed byte overhead of a <c>"GSIG"</c> signature trailer: Magic(4) + Ver(1) + Alg(1) + KeyId(32) + SigLen(4).</summary>
+    public const int SignatureTrailerFixedSize = 4 + 1 + 1 + KeyIdSize + 4; // 42
+
+    /// <summary>Hard maximum accepted signature byte length in a <c>"GSIG"</c> trailer (64 KiB).</summary>
+    public const int MaxSignatureBytes = 65_536;
+
+    /// <summary>Hard maximum total <c>"GSIG"</c> trailer length (42 + 65,536 B).</summary>
+    public const int MaxSignatureTrailerBytes = SignatureTrailerFixedSize + MaxSignatureBytes; // 65_578
+
     /// <summary>Default key-committing AEAD cipher (BLAKE3 CMT-4 + RFC 8452 AES-256-GCM-SIV).</summary>
     public const CommittingAeadAlgorithm DefaultAeadAlgorithm = CommittingAeadAlgorithm.Aes256GcmSiv;
 

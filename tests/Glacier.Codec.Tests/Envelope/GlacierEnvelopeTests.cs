@@ -332,10 +332,17 @@ public sealed class GlacierEnvelopeTests
         using KemKeyPair kp = GlacierEnvelope.CreateKeyPair(KemAlgorithm.MlKem768);
         byte[] envelope = GlacierEnvelope.Encrypt("test"u8, kp.Algorithm, kp.PublicKey);
 
+        // Setting HasSignatureTrailer on an unsigned envelope is structurally inspectable, but Decrypt fails closed.
         byte[] flagged = envelope.ToArray();
         BinaryPrimitives.WriteUInt16LittleEndian(flagged.AsSpan(6, 2), (ushort)EnvelopeFlags.HasSignatureTrailer);
-        Assert.Throws<CryptographicException>(() => GlacierEnvelope.InspectHeader(flagged));
+        Assert.True(GlacierEnvelope.InspectHeader(flagged).HasSignatureTrailer);
         Assert.Throws<CryptographicException>(() => GlacierEnvelope.Decrypt(flagged, in kp));
+
+        // Unknown header flag bits (e.g. 0x0002) are rejected immediately in both InspectHeader and Decrypt.
+        byte[] unknownFlagged = envelope.ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(unknownFlagged.AsSpan(6, 2), 0x0002);
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.InspectHeader(unknownFlagged));
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.Decrypt(unknownFlagged, in kp));
 
         // Overflow safety on GetMaxEncryptedLength
         Assert.Throws<OverflowException>(() =>
@@ -347,6 +354,322 @@ public sealed class GlacierEnvelopeTests
         using var creds = new EnvelopeCredentialSet();
         creds.AddKem(in kp);
         Assert.Throws<ArgumentException>(() => GlacierEnvelope.Decrypt(sameBuf, sameBuf, creds));
+    }
+
+    [Theory]
+    [InlineData(0, SignatureAlgorithm.MlDsa65)]
+    [InlineData(4096, SignatureAlgorithm.MlDsa87)]
+    [InlineData(4096 * 3 + 321, SignatureAlgorithm.SlhDsaShake128f)]
+    [InlineData(5000, SignatureAlgorithm.MlDsa87SlhDsaShake256s)]
+    public async Task SignedEnvelope_SpanStreamAsync_BoundaryRoundtripAndVerifyWithoutDek(int length, SignatureAlgorithm sigAlg)
+    {
+        using KemKeyPair kemKp = GlacierEnvelope.CreateKeyPair(KemAlgorithm.MlKem768);
+        using SignatureKeyPair sigKp = GlacierEnvelope.CreateSigningKeyPair(sigAlg);
+        using var signingCreds = new EnvelopeSigningCredentials(in sigKp);
+        using var verifiers = new EnvelopeVerifierSet().AddSigner(in sigKp);
+        using var recipients = new EnvelopeRecipientSet().AddKem(in kemKp);
+        using var creds = new EnvelopeCredentialSet().AddKem(in kemKp);
+
+        byte[] plaintext = new byte[length];
+        RandomNumberGenerator.Fill(plaintext);
+        byte[] aad = "signed-envelope-aad"u8.ToArray();
+
+        EnvelopeEncryptionOptions encOpts = FastTestEncryptOptions();
+        encOpts.SigningCredentials = signingCreds;
+
+        long expectedLen = GlacierEnvelope.GetMaxEncryptedLength(length, recipients, encOpts);
+        long explicitLen = GlacierEnvelope.GetMaxEncryptedLength(length, GlacierEnvelope.GetHeaderByteLength(recipients), encOpts.ChunkSize, sigAlg);
+        Assert.Equal(expectedLen, explicitLen);
+
+        // 1. Span Encrypt + VerifySignature (without DEK) + Decrypt + TryDecrypt
+        byte[] spanSealed = new byte[(int)expectedLen];
+        int written = GlacierEnvelope.Encrypt(plaintext, spanSealed, recipients, aad, encOpts);
+        Assert.Equal((int)expectedLen, written);
+
+        EnvelopeHeaderInfo info = GlacierEnvelope.InspectHeader(spanSealed);
+        Assert.True(info.HasSignatureTrailer);
+        Assert.True(info.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer));
+
+        Assert.True(GlacierEnvelope.VerifySignature(spanSealed, verifiers));
+        Assert.True(GlacierEnvelope.VerifySignature(spanSealed, sigAlg, sigKp.PublicKey));
+
+        EnvelopeDecryptionOptions decOpts = FastTestDecryptOptions();
+        decOpts.ExpectedSigners = verifiers;
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(spanSealed, creds, aad, decOpts));
+
+        byte[] tryOut = new byte[length];
+        Assert.True(GlacierEnvelope.TryDecrypt(spanSealed, tryOut, out int decWritten, creds, aad, decOpts));
+        Assert.Equal(length, decWritten);
+        Assert.Equal(plaintext, tryOut);
+
+        // 2. Stream Encrypt + VerifySignature(Stream) + Seekable & Non-Seekable Stream Decrypt
+        using var streamSealedMs = new MemoryStream();
+        using (var ptMs = new MemoryStream(plaintext))
+        {
+            GlacierEnvelope.Encrypt(ptMs, streamSealedMs, recipients, aad, encOpts);
+        }
+
+        byte[] streamSealed = streamSealedMs.ToArray();
+        Assert.Equal((int)expectedLen, streamSealed.Length);
+
+        using (var verifyMs = new MemoryStream(streamSealed))
+        {
+            Assert.True(GlacierEnvelope.VerifySignature(verifyMs, verifiers));
+        }
+
+        using (var seekableMs = new MemoryStream(streamSealed))
+        using (var outMs = new MemoryStream())
+        {
+            GlacierEnvelope.Decrypt(seekableMs, outMs, creds, aad, decOpts);
+            Assert.Equal(plaintext, outMs.ToArray());
+        }
+
+        using (var nonSeekStream = new OneByteReadStream(streamSealed))
+        using (var outMs = new MemoryStream())
+        {
+            GlacierEnvelope.Decrypt(nonSeekStream, outMs, creds, aad, decOpts);
+            Assert.Equal(plaintext, outMs.ToArray());
+        }
+
+        // 3. Async Stream Encrypt + VerifySignatureAsync + Async Decrypt (Seekable & Non-Seekable)
+        using var asyncSealedMs = new MemoryStream();
+        using (var ptMs = new MemoryStream(plaintext))
+        {
+            await GlacierEnvelope.EncryptAsync(ptMs, asyncSealedMs, recipients, aad, encOpts);
+        }
+
+        byte[] asyncSealed = asyncSealedMs.ToArray();
+        using (var verifyAsyncStream = new OneByteReadStream(asyncSealed))
+        {
+            Assert.True(await GlacierEnvelope.VerifySignatureAsync(verifyAsyncStream, verifiers));
+        }
+
+        using (var seekableAsyncMs = new MemoryStream(asyncSealed))
+        using (var outMs = new MemoryStream())
+        {
+            await GlacierEnvelope.DecryptAsync(seekableAsyncMs, outMs, creds, aad, decOpts);
+            Assert.Equal(plaintext, outMs.ToArray());
+        }
+
+        using (var nonSeekAsyncMs = new OneByteReadStream(asyncSealed))
+        using (var outMs = new MemoryStream())
+        {
+            await GlacierEnvelope.DecryptAsync(nonSeekAsyncMs, outMs, creds, aad, decOpts);
+            Assert.Equal(plaintext, outMs.ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task SignedEnvelope_FailClosedPolicy_AntiStrip_TrailingBytes_AndZeroLeak()
+    {
+        using KemKeyPair kemKp = GlacierEnvelope.CreateKeyPair(KemAlgorithm.MlKem768);
+        using SignatureKeyPair signerKp = GlacierEnvelope.CreateSigningKeyPair(SignatureAlgorithm.MlDsa65);
+        using SignatureKeyPair wrongSignerKp = GlacierEnvelope.CreateSigningKeyPair(SignatureAlgorithm.MlDsa65);
+        using var signingCreds = new EnvelopeSigningCredentials(in signerKp);
+        using var validVerifiers = new EnvelopeVerifierSet().AddSigner(in signerKp);
+        using var wrongVerifiers = new EnvelopeVerifierSet().AddSigner(in wrongSignerKp);
+        using var recipients = new EnvelopeRecipientSet().AddKem(in kemKp);
+        using var creds = new EnvelopeCredentialSet().AddKem(in kemKp);
+
+        byte[] plaintext = new byte[1200];
+        RandomNumberGenerator.Fill(plaintext);
+
+        EnvelopeEncryptionOptions signedOpts = FastTestEncryptOptions();
+        signedOpts.SigningCredentials = signingCreds;
+
+        byte[] signedEnv = GlacierEnvelope.Encrypt(plaintext, recipients, options: signedOpts);
+        byte[] unsignedEnv = GlacierEnvelope.Encrypt(plaintext, recipients, options: FastTestEncryptOptions());
+
+        // Unsigned envelope vs VerifySignature -> false
+        Assert.False(GlacierEnvelope.VerifySignature(unsignedEnv, validVerifiers));
+
+        // Unsigned envelope when ExpectedSigners or RequireSignature is set -> fail closed
+        Assert.Throws<CryptographicException>(() =>
+            GlacierEnvelope.Decrypt(unsignedEnv, creds, options: new EnvelopeDecryptionOptions { ExpectedSigners = validVerifiers }));
+        Assert.Throws<CryptographicException>(() =>
+            GlacierEnvelope.Decrypt(unsignedEnv, creds, options: new EnvelopeDecryptionOptions { RequireSignature = true }));
+
+        // Signed envelope without ExpectedSigners and AllowUnverifiedSignatureTrailer == false -> fail closed
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.Decrypt(signedEnv, creds));
+
+        // Signed envelope with AllowUnverifiedSignatureTrailer == true succeeds when trailer is structurally intact
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(
+            signedEnv, creds, options: new EnvelopeDecryptionOptions { AllowUnverifiedSignatureTrailer = true }));
+
+        // Wrong signer -> VerifySignature returns false; Decrypt/TryDecrypt fail closed with zero canary mutation
+        Assert.False(GlacierEnvelope.VerifySignature(signedEnv, wrongVerifiers));
+
+        byte[] canaryDest = new byte[plaintext.Length];
+        Array.Fill(canaryDest, (byte)0xA5);
+        Assert.False(GlacierEnvelope.TryDecrypt(
+            signedEnv,
+            canaryDest,
+            out int bytesWritten,
+            creds,
+            options: new EnvelopeDecryptionOptions { ExpectedSigners = wrongVerifiers }));
+        Assert.Equal(0, bytesWritten);
+        Assert.All(canaryDest, b => Assert.Equal((byte)0xA5, b));
+
+        // Corrupt signature byte: VerifySignature -> false; Decrypt (Span, Seekable Stream, Non-Seekable Stream) -> throws BEFORE writing chunk 0
+        byte[] badSigEnv = (byte[])signedEnv.Clone();
+        badSigEnv[^10] ^= 0x01;
+        Assert.False(GlacierEnvelope.VerifySignature(badSigEnv, validVerifiers));
+        Assert.Throws<CryptographicException>(() =>
+            GlacierEnvelope.Decrypt(badSigEnv, creds, options: new EnvelopeDecryptionOptions { ExpectedSigners = validVerifiers }));
+
+        using (var seekBad = new MemoryStream(badSigEnv))
+        using (var outMs = new MemoryStream())
+        {
+            Assert.Throws<CryptographicException>(() =>
+                GlacierEnvelope.Decrypt(seekBad, outMs, creds, options: new EnvelopeDecryptionOptions { ExpectedSigners = validVerifiers }));
+            Assert.Equal(0, outMs.Length);
+        }
+
+        using (var nonSeekBad = new OneByteReadStream(badSigEnv))
+        using (var outMs = new MemoryStream())
+        {
+            Assert.Throws<CryptographicException>(() =>
+                GlacierEnvelope.Decrypt(nonSeekBad, outMs, creds, options: new EnvelopeDecryptionOptions { ExpectedSigners = validVerifiers }));
+            Assert.Equal(0, outMs.Length);
+        }
+
+        // Trailing byte after signature -> throws CryptographicException everywhere (even VerifySignature & AllowUnverified)
+        byte[] trailingEnv = new byte[signedEnv.Length + 1];
+        signedEnv.CopyTo(trailingEnv, 0);
+        trailingEnv[^1] = 0x99;
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.VerifySignature(trailingEnv, validVerifiers));
+        Assert.Throws<CryptographicException>(() =>
+            GlacierEnvelope.Decrypt(trailingEnv, creds, options: new EnvelopeDecryptionOptions { AllowUnverifiedSignatureTrailer = true }));
+        using (var trailingMs = new MemoryStream(trailingEnv))
+        {
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                GlacierEnvelope.VerifySignatureAsync(trailingMs, validVerifiers));
+        }
+
+        // Truncated trailer -> throws CryptographicException
+        byte[] truncatedTrailer = signedEnv.AsSpan(0, signedEnv.Length - 1).ToArray();
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.VerifySignature(truncatedTrailer, validVerifiers));
+
+        // Unknown header flags bit -> rejected even in InspectHeader & VerifySignature
+        byte[] badFlagsEnv = (byte[])signedEnv.Clone();
+        badFlagsEnv[6] = 0x02;
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.InspectHeader(badFlagsEnv));
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.VerifySignature(badFlagsEnv, validVerifiers));
+
+        // Attempt to strip HasSignatureTrailer flag from signed header (with or without trailer removal) -> breaks HeaderMac
+        byte[] strippedFlagEnv = (byte[])signedEnv.Clone();
+        strippedFlagEnv[6] = 0x00;
+        Assert.False(GlacierEnvelope.VerifySignature(strippedFlagEnv, validVerifiers));
+        Assert.Throws<CryptographicException>(() =>
+            GlacierEnvelope.Decrypt(strippedFlagEnv, creds, options: new EnvelopeDecryptionOptions { ExpectedSigners = validVerifiers }));
+
+        // Corrupt SignerKeyId -> VerifySignature returns false
+        byte[] badKeyIdEnv = (byte[])signedEnv.Clone();
+        int sigLen = SignatureFactory.Create(SignatureAlgorithm.MlDsa65).SignatureSizeInBytes;
+        badKeyIdEnv[^(sigLen + 4 + 1)] ^= 0x01;
+        Assert.False(GlacierEnvelope.VerifySignature(badKeyIdEnv, validVerifiers));
+
+        // Corrupt GSIG magic -> throws CryptographicException
+        byte[] badMagicEnv = (byte[])signedEnv.Clone();
+        badMagicEnv[^(sigLen + EnvelopeConstants.SignatureTrailerFixedSize)] = (byte)'X';
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.VerifySignature(badMagicEnv, validVerifiers));
+
+        // CustomHybrid rejected in credentials & verifiers
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new EnvelopeSigningCredentials(SignatureAlgorithm.CustomHybrid, new byte[10], new byte[10]));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new EnvelopeVerifierSet().AddSigner(SignatureAlgorithm.CustomHybrid, new byte[10]));
+    }
+
+    [Fact]
+    public async Task SignedEnvelope_RewrapRejectsAndRotateDataKeyReSignsCleanly()
+    {
+        using KemKeyPair oldKem = GlacierEnvelope.CreateKeyPair(KemAlgorithm.MlKem768);
+        using KemKeyPair newKem = GlacierEnvelope.CreateKeyPair(KemAlgorithm.MlKem768);
+        using SignatureKeyPair oldSig = GlacierEnvelope.CreateSigningKeyPair(SignatureAlgorithm.MlDsa65);
+        using SignatureKeyPair newSig = GlacierEnvelope.CreateSigningKeyPair(SignatureAlgorithm.MlDsa87);
+
+        using var oldSignCreds = new EnvelopeSigningCredentials(in oldSig);
+        using var newSignCreds = new EnvelopeSigningCredentials(in newSig);
+        using var oldVerifiers = new EnvelopeVerifierSet().AddSigner(in oldSig);
+        using var newVerifiers = new EnvelopeVerifierSet().AddSigner(in newSig);
+
+        using var oldRecipients = new EnvelopeRecipientSet().AddKem(in oldKem);
+        using var newRecipients = new EnvelopeRecipientSet().AddKem(in newKem);
+        using var oldCreds = new EnvelopeCredentialSet().AddKem(in oldKem);
+        using var newCreds = new EnvelopeCredentialSet().AddKem(in newKem);
+
+        byte[] plaintext = new byte[4096 * 2 + 511];
+        RandomNumberGenerator.Fill(plaintext);
+        byte[] aad = "rotate-signed-aad"u8.ToArray();
+
+        EnvelopeEncryptionOptions encOpts = FastTestEncryptOptions();
+        encOpts.SigningCredentials = oldSignCreds;
+
+        byte[] signedEnv = GlacierEnvelope.Encrypt(plaintext, oldRecipients, aad, encOpts);
+
+        // RewrapRecipients MUST reject signed envelopes across Span, Stream, and Async
+        Assert.Throws<NotSupportedException>(() =>
+            GlacierEnvelope.RewrapRecipients(signedEnv, oldCreds, newRecipients, aad));
+        using (var src = new MemoryStream(signedEnv))
+        using (var dst = new MemoryStream())
+        {
+            Assert.Throws<NotSupportedException>(() =>
+                GlacierEnvelope.RewrapRecipients(src, dst, oldCreds, newRecipients, aad));
+        }
+        using (var src = new MemoryStream(signedEnv))
+        using (var dst = new MemoryStream())
+        {
+            await Assert.ThrowsAsync<NotSupportedException>(() =>
+                GlacierEnvelope.RewrapRecipientsAsync(src, dst, oldCreds, newRecipients, aad));
+        }
+
+        EnvelopeDecryptionOptions srcDecOpts = new() { ExpectedSigners = oldVerifiers };
+
+        // RotateDataKey MUST reject silently dropping signature without AllowDropSignatureOnRotate = true
+        Assert.Throws<InvalidOperationException>(() =>
+            GlacierEnvelope.RotateDataKey(signedEnv, oldCreds, newRecipients, aad, FastTestEncryptOptions(), srcDecOpts));
+        using (var src = new MemoryStream(signedEnv))
+        using (var dst = new MemoryStream())
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                GlacierEnvelope.RotateDataKey(src, dst, oldCreds, newRecipients, aad, FastTestEncryptOptions(), srcDecOpts));
+        }
+
+        // RotateDataKey with AllowDropSignatureOnRotate = true produces a clean unsigned envelope
+        EnvelopeEncryptionOptions dropOpts = FastTestEncryptOptions();
+        dropOpts.AllowDropSignatureOnRotate = true;
+        byte[] rotatedUnsigned = GlacierEnvelope.RotateDataKey(signedEnv, oldCreds, newRecipients, aad, dropOpts, srcDecOpts);
+        Assert.False(GlacierEnvelope.InspectHeader(rotatedUnsigned).HasSignatureTrailer);
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(rotatedUnsigned, newCreds, aad));
+
+        // RotateDataKey (Span, Stream, Async) with new SigningCredentials rotates DEK + re-signs
+        EnvelopeEncryptionOptions reSignOpts = FastTestEncryptOptions();
+        reSignOpts.SigningCredentials = newSignCreds;
+
+        byte[] rotatedSpan = GlacierEnvelope.RotateDataKey(signedEnv, oldCreds, newRecipients, aad, reSignOpts, srcDecOpts);
+        Assert.False(GlacierEnvelope.VerifySignature(rotatedSpan, oldVerifiers));
+        Assert.True(GlacierEnvelope.VerifySignature(rotatedSpan, newVerifiers));
+        Assert.Throws<CryptographicException>(() => GlacierEnvelope.Decrypt(rotatedSpan, oldCreds, aad, new EnvelopeDecryptionOptions { ExpectedSigners = newVerifiers }));
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(rotatedSpan, newCreds, aad, new EnvelopeDecryptionOptions { ExpectedSigners = newVerifiers }));
+
+        using var rotStreamDst = new MemoryStream();
+        using (var rotStreamSrc = new MemoryStream(signedEnv))
+        {
+            GlacierEnvelope.RekeyStream(rotStreamSrc, rotStreamDst, oldCreds, newRecipients, aad, reSignOpts, srcDecOpts);
+        }
+        byte[] rotatedStreamBytes = rotStreamDst.ToArray();
+        Assert.True(GlacierEnvelope.VerifySignature(rotatedStreamBytes, newVerifiers));
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(rotatedStreamBytes, newCreds, aad, new EnvelopeDecryptionOptions { ExpectedSigners = newVerifiers }));
+
+        using var rotAsyncDst = new MemoryStream();
+        using (var rotAsyncSrc = new OneByteReadStream(signedEnv))
+        {
+            await GlacierEnvelope.RotateDataKeyAsync(rotAsyncSrc, rotAsyncDst, oldCreds, newRecipients, aad, reSignOpts, srcDecOpts);
+        }
+        byte[] rotatedAsyncBytes = rotAsyncDst.ToArray();
+        Assert.True(GlacierEnvelope.VerifySignature(rotatedAsyncBytes, newVerifiers));
+        Assert.Equal(plaintext, GlacierEnvelope.Decrypt(rotatedAsyncBytes, newCreds, aad, new EnvelopeDecryptionOptions { ExpectedSigners = newVerifiers }));
     }
 
     private sealed class OneByteReadStream : Stream

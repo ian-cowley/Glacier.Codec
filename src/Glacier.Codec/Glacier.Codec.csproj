@@ -19,8 +19,8 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>Glacier.Codec</PackageId>
-    <Version>1.4.0</Version>
-    <PackageReleaseNotes>v1.4.0: GlacierEnvelope v1 (.gpqc) multi-recipient streaming post-quantum authenticated envelope combining dual-PQC KEMs (ML-KEM-1024+HQC-256 default), RFC 9106 Argon2id passphrase slots, and BLAKE3 CMT-4 key-committing AEAD (AES-256-GCM-SIV default), with RewrapRecipients and RotateDataKey.</PackageReleaseNotes>
+    <Version>1.5.0</Version>
+    <PackageReleaseNotes>v1.5.0: Added pure C# NIST FIPS 204 ML-DSA (ML-DSA-65, ML-DSA-87), NIST FIPS 205 SLH-DSA-SHAKE (128f, 256f, 256s), HybridSignature (MlDsa87SlhDsaShake256s default L5), and embedded "GSIG" post-quantum signature trailers in GlacierEnvelope (.gpqc v1).</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Enterprise ultra-high-throughput cryptographic and compression library in pure C# .NET 10 with Native AOT, hardware intrinsics (AVX-512, VAES, VPCLMULQDQ, ARMv8 Crypto), crypto-agile PQC (ML-KEM-768/1024, FrodoKEM-976/1344-AES, HQC-128/192/256, X-Wing, composable HybridKem), AES-256-GCM-SIV, XChaCha20-Poly1305, and BLAKE3 key-committing AEAD.</Description>

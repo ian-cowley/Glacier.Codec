@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using Glacier.Codec.Cryptography.CommittingAead;
 using Glacier.Codec.Cryptography.PostQuantum;
+using Glacier.Codec.Memory;
 
 /// <summary>
 /// Envelope header feature flags.
@@ -11,12 +12,12 @@ using Glacier.Codec.Cryptography.PostQuantum;
 [Flags]
 public enum EnvelopeFlags : ushort
 {
-    /// <summary>No optional flags set (required for v1).</summary>
+    /// <summary>No optional flags set.</summary>
     None = 0,
 
     /// <summary>
-    /// Reserved for Item #2: embedded ML-DSA / SLH-DSA signature trailer following the final chunk.
-    /// Rejected by v1 decoders until Item #2 signature verification is implemented.
+    /// Indicates an embedded post-quantum <c>"GSIG"</c> signature trailer (ML-DSA / SLH-DSA / hybrid)
+    /// immediately following the final payload chunk.
     /// </summary>
     HasSignatureTrailer = 1 << 0
 }
@@ -117,6 +118,18 @@ public sealed class EnvelopeEncryptionOptions
     /// </summary>
     public bool AllowUnsafeWeakArgon2idForTesting { get; set; }
 
+    /// <summary>
+    /// Optional post-quantum signing credentials (<c>ML-DSA</c> / <c>SLH-DSA</c> / hybrid).
+    /// When set, sets <see cref="EnvelopeFlags.HasSignatureTrailer"/> and appends an authenticated <c>"GSIG"</c> trailer.
+    /// </summary>
+    public EnvelopeSigningCredentials? SigningCredentials { get; set; }
+
+    /// <summary>
+    /// Explicit opt-in required to drop an existing <c>"GSIG"</c> signature when calling
+    /// <c>RotateDataKey</c> / <c>RekeyStream</c> without supplying <see cref="SigningCredentials"/>.
+    /// </summary>
+    public bool AllowDropSignatureOnRotate { get; set; }
+
     internal void Validate()
     {
         if (!Enum.IsDefined(AeadAlgorithm))
@@ -131,6 +144,8 @@ public sealed class EnvelopeEncryptionOptions
                 ChunkSize,
                 $"ChunkSize must be between {EnvelopeConstants.MinChunkSize} and {EnvelopeConstants.MaxChunkSize} bytes.");
         }
+
+        SigningCredentials?.ThrowIfDisposed();
     }
 }
 
@@ -169,6 +184,23 @@ public sealed class EnvelopeDecryptionOptions
     /// </summary>
     public bool AllowUnsafeWeakArgon2idForTesting { get; set; }
 
+    /// <summary>
+    /// Trusted sender public keys allowed to verify a <c>"GSIG"</c> trailer.
+    /// When set, signed envelopes MUST verify under a key in this set and unsigned envelopes are rejected.
+    /// </summary>
+    public EnvelopeVerifierSet? ExpectedSigners { get; set; }
+
+    /// <summary>
+    /// When <c>true</c>, unsigned envelopes (<see cref="EnvelopeFlags.None"/>) are rejected.
+    /// </summary>
+    public bool RequireSignature { get; set; }
+
+    /// <summary>
+    /// Explicit opt-in allowing decryption of a signed envelope (<see cref="EnvelopeFlags.HasSignatureTrailer"/>)
+    /// when <see cref="ExpectedSigners"/> is <c>null</c> (the <c>"GSIG"</c> trailer structure and EOF are still strictly validated).
+    /// </summary>
+    public bool AllowUnverifiedSignatureTrailer { get; set; }
+
     internal void Validate()
     {
         if (MaxChunkSize < EnvelopeConstants.MinChunkSize || MaxChunkSize > EnvelopeConstants.MaxChunkSize)
@@ -185,6 +217,8 @@ public sealed class EnvelopeDecryptionOptions
             throw new ArgumentOutOfRangeException(nameof(MaxArgon2idIterations), MaxArgon2idIterations, "MaxArgon2idIterations out of specification bounds.");
         if (MaxArgon2idParallelism < 1 || MaxArgon2idParallelism > EnvelopeConstants.MaxArgon2idParallelism)
             throw new ArgumentOutOfRangeException(nameof(MaxArgon2idParallelism), MaxArgon2idParallelism, "MaxArgon2idParallelism out of specification bounds.");
+
+        ExpectedSigners?.ThrowIfDisposed();
     }
 }
 
@@ -235,6 +269,13 @@ public sealed class EnvelopeHeaderInfo
     /// <summary>Wire flags.</summary>
     public EnvelopeFlags Flags { get; }
 
+    /// <summary>
+    /// <c>true</c> if the unauthenticated header indicates a <c>"GSIG"</c> signature trailer is present.
+    /// Do NOT trust until <see cref="GlacierEnvelope.VerifySignature(ReadOnlySpan{byte}, EnvelopeVerifierSet, EnvelopeDecryptionOptions?)"/>
+    /// or authenticated decryption completes.
+    /// </summary>
+    public bool HasSignatureTrailer => Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
+
     /// <summary>Committing AEAD cipher algorithm.</summary>
     public CommittingAeadAlgorithm AeadAlgorithm { get; }
 
@@ -266,5 +307,155 @@ public sealed class EnvelopeHeaderInfo
         EnvelopeId = envelopeId;
         TotalHeaderBytes = totalHeaderBytes;
         Recipients = recipients;
+    }
+}
+
+/// <summary>
+/// Post-quantum sender signing credentials (<c>ML-DSA</c> / <c>SLH-DSA</c> / hybrid) backed by <see cref="SecureMemory"/>.
+/// </summary>
+public sealed class EnvelopeSigningCredentials : IDisposable
+{
+    private readonly byte[] _publicKey;
+    private readonly SecureMemory _secretKey;
+    private bool _disposed;
+
+    /// <summary>Post-quantum signature algorithm identifier.</summary>
+    public SignatureAlgorithm Algorithm { get; }
+
+    internal ISignatureAlgorithm Engine { get; }
+
+    internal ReadOnlySpan<byte> PublicKeySpan
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _publicKey;
+        }
+    }
+
+    internal ReadOnlySpan<byte> SecretKeySpan
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _secretKey.ReadOnlySpan;
+        }
+    }
+
+    /// <summary>Initializes signing credentials from a <see cref="SignatureKeyPair"/>, defensively copying keys into unmanaged <see cref="SecureMemory"/>.</summary>
+    public EnvelopeSigningCredentials(in SignatureKeyPair keyPair)
+        : this(keyPair.Algorithm, keyPair.PublicKey, keyPair.SecretKey)
+    {
+    }
+
+    /// <summary>Initializes signing credentials from raw public/secret keys, validating exact lengths against <see cref="SignatureFactory"/>.</summary>
+    public EnvelopeSigningCredentials(SignatureAlgorithm algorithm, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> secretKey)
+    {
+        if (algorithm == SignatureAlgorithm.CustomHybrid || !SignatureFactory.TryCreate(algorithm, out ISignatureAlgorithm? engine))
+        {
+            throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom signature algorithm: {algorithm}.");
+        }
+
+        if (engine.SignatureSizeInBytes > EnvelopeConstants.MaxSignatureBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Signature size ({engine.SignatureSizeInBytes} B) exceeds envelope maximum of {EnvelopeConstants.MaxSignatureBytes} B.");
+        }
+
+        if (publicKey.Length != engine.PublicKeySizeInBytes)
+        {
+            throw new ArgumentException($"Public key for {engine.AlgorithmName} must be exactly {engine.PublicKeySizeInBytes} bytes (received {publicKey.Length}).", nameof(publicKey));
+        }
+
+        if (secretKey.Length != engine.SecretKeySizeInBytes)
+        {
+            throw new ArgumentException($"Secret key for {engine.AlgorithmName} must be exactly {engine.SecretKeySizeInBytes} bytes (received {secretKey.Length}).", nameof(secretKey));
+        }
+
+        Algorithm = algorithm;
+        Engine = engine;
+        _publicKey = publicKey.ToArray();
+        _secretKey = new SecureMemory(secretKey.Length);
+        secretKey.CopyTo(_secretKey.Span);
+    }
+
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    /// <summary>Deterministically wipes secret key material from unmanaged memory.</summary>
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _secretKey.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Collects trusted sender public keys used to authenticate a signed <c>GlacierEnvelope</c> (<c>"GSIG"</c> trailer).
+/// </summary>
+public sealed class EnvelopeVerifierSet : IDisposable
+{
+    internal readonly struct TrustedSigner
+    {
+        public readonly SignatureAlgorithm Algorithm;
+        public readonly ISignatureAlgorithm Engine;
+        public readonly byte[] PublicKey;
+
+        public TrustedSigner(SignatureAlgorithm algorithm, ISignatureAlgorithm engine, byte[] publicKey)
+        {
+            Algorithm = algorithm;
+            Engine = engine;
+            PublicKey = publicKey;
+        }
+    }
+
+    private readonly List<TrustedSigner> _signers = new();
+    private bool _disposed;
+
+    /// <summary>Total number of configured trusted signers.</summary>
+    public int Count => _signers.Count;
+
+    internal IReadOnlyList<TrustedSigner> Signers
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _signers;
+        }
+    }
+
+    /// <summary>Adds a trusted PQC/hybrid sender public key.</summary>
+    public EnvelopeVerifierSet AddSigner(SignatureAlgorithm algorithm, ReadOnlySpan<byte> publicKey)
+    {
+        ThrowIfDisposed();
+        if (algorithm == SignatureAlgorithm.CustomHybrid || !SignatureFactory.TryCreate(algorithm, out ISignatureAlgorithm? engine))
+        {
+            throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom signature algorithm: {algorithm}.");
+        }
+
+        if (publicKey.Length != engine.PublicKeySizeInBytes)
+        {
+            throw new ArgumentException($"Public key for {engine.AlgorithmName} must be exactly {engine.PublicKeySizeInBytes} bytes (received {publicKey.Length}).", nameof(publicKey));
+        }
+
+        _signers.Add(new TrustedSigner(algorithm, engine, publicKey.ToArray()));
+        return this;
+    }
+
+    /// <summary>Adds the public key from <paramref name="keyPair"/> as a trusted sender.</summary>
+    public EnvelopeVerifierSet AddSigner(in SignatureKeyPair keyPair)
+        => AddSigner(keyPair.Algorithm, keyPair.PublicKey);
+
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    /// <summary>Clears trusted signer entries.</summary>
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _signers.Clear();
+        }
     }
 }

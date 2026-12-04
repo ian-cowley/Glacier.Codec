@@ -8,12 +8,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Codec.Cryptography.CommittingAead;
 using Glacier.Codec.Cryptography.PostQuantum;
+using Glacier.Codec.Hashing.Blake3;
 using Glacier.Codec.Memory;
 
 /// <summary>
 /// High-throughput, streaming, multi-recipient post-quantum authenticated envelope (.gpqc v1).
 /// Combines crypto-agile PQC KEMs (default: <see cref="KemAlgorithm.MlKem1024Hqc256"/>) and RFC 9106 Argon2id
-/// passphrase slots with BLAKE3 CMT-4 key-committing AEADs (<see cref="CommittingAeadAlgorithm.Aes256GcmSiv"/> default).
+/// passphrase slots with BLAKE3 CMT-4 key-committing AEADs (<see cref="CommittingAeadAlgorithm.Aes256GcmSiv"/> default),
+/// plus optional FIPS 204/205 post-quantum sender signature trailers (<c>"GSIG"</c>).
 /// </summary>
 public static class GlacierEnvelope
 {
@@ -25,13 +27,20 @@ public static class GlacierEnvelope
         => KemFactory.CreateKeyPair(algorithm);
 
     /// <summary>
+    /// Generates a new <see cref="SignatureKeyPair"/> backed by <see cref="SecureMemory"/> for the specified
+    /// <paramref name="algorithm"/> (defaults to <see cref="EnvelopeConstants.DefaultSignatureAlgorithm"/>).
+    /// </summary>
+    public static SignatureKeyPair CreateSigningKeyPair(SignatureAlgorithm algorithm = EnvelopeConstants.DefaultSignatureAlgorithm)
+        => SignatureFactory.CreateKeyPair(algorithm);
+
+    /// <summary>
     /// Computes the exact serialized header length in bytes for <paramref name="recipients"/>.
     /// </summary>
     public static int GetHeaderByteLength(EnvelopeRecipientSet recipients)
         => EnvelopeHeaderCodec.ComputeHeaderByteLength(recipients);
 
     /// <summary>
-    /// Computes the exact encrypted envelope length in bytes for <paramref name="plaintextLength"/> and <paramref name="recipients"/>.
+    /// Computes the exact encrypted envelope length in bytes for <paramref name="plaintextLength"/>, <paramref name="recipients"/>, and <paramref name="options"/>.
     /// </summary>
     public static long GetMaxEncryptedLength(
         long plaintextLength,
@@ -42,13 +51,23 @@ public static class GlacierEnvelope
         EnvelopeEncryptionOptions opts = options ?? new EnvelopeEncryptionOptions();
         opts.Validate();
         int headerLen = EnvelopeHeaderCodec.ComputeHeaderByteLength(recipients);
-        return GetMaxEncryptedLength(plaintextLength, headerLen, opts.ChunkSize);
+        return GetMaxEncryptedLength(plaintextLength, headerLen, opts.ChunkSize, opts.SigningCredentials?.Algorithm);
     }
 
     /// <summary>
-    /// Computes the exact encrypted envelope length in bytes using <see cref="Math.DivRem(long, long)"/> and checked arithmetic.
+    /// Computes the exact encrypted envelope length in bytes for an unsigned envelope using <see cref="Math.DivRem(long, long)"/> and checked arithmetic.
     /// </summary>
     public static long GetMaxEncryptedLength(long plaintextLength, int headerByteLength, int chunkSize)
+        => GetMaxEncryptedLength(plaintextLength, headerByteLength, chunkSize, signatureAlgorithm: null);
+
+    /// <summary>
+    /// Computes the exact encrypted envelope length in bytes (including any <c>"GSIG"</c> trailer when <paramref name="signatureAlgorithm"/> is specified).
+    /// </summary>
+    public static long GetMaxEncryptedLength(
+        long plaintextLength,
+        int headerByteLength,
+        int chunkSize,
+        SignatureAlgorithm? signatureAlgorithm)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(plaintextLength);
         if (headerByteLength < EnvelopeConstants.FixedHeaderSize + EnvelopeConstants.HeaderMacSize ||
@@ -62,15 +81,31 @@ public static class GlacierEnvelope
             throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, "ChunkSize is out of specification bounds.");
         }
 
+        long trailerBytes = 0;
+        if (signatureAlgorithm is SignatureAlgorithm sigAlg)
+        {
+            if (sigAlg == SignatureAlgorithm.CustomHybrid || !SignatureFactory.TryCreate(sigAlg, out ISignatureAlgorithm? sigEngine))
+            {
+                throw new ArgumentOutOfRangeException(nameof(signatureAlgorithm), sigAlg, $"Unsupported or custom signature algorithm: {sigAlg}.");
+            }
+
+            if (sigEngine.SignatureSizeInBytes > EnvelopeConstants.MaxSignatureBytes)
+            {
+                throw new ArgumentOutOfRangeException(nameof(signatureAlgorithm), sigAlg, $"Signature size exceeds envelope limit ({EnvelopeConstants.MaxSignatureBytes} B).");
+            }
+
+            trailerBytes = checked((long)EnvelopeConstants.SignatureTrailerFixedSize + sigEngine.SignatureSizeInBytes);
+        }
+
         if (plaintextLength == 0)
         {
-            return checked((long)headerByteLength + EnvelopeConstants.ChunkFrameOverhead);
+            return checked((long)headerByteLength + EnvelopeConstants.ChunkFrameOverhead + trailerBytes);
         }
 
         long quot = Math.DivRem(plaintextLength, chunkSize, out long rem);
         long chunkCount = checked(quot + (rem > 0 ? 1L : 0L));
         long frameBytes = checked(plaintextLength + checked(chunkCount * (long)EnvelopeConstants.ChunkFrameOverhead));
-        return checked((long)headerByteLength + frameBytes);
+        return checked((long)headerByteLength + frameBytes + trailerBytes);
     }
 
     #region InspectHeader
@@ -99,6 +134,118 @@ public static class GlacierEnvelope
         EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
         EnvelopeHeaderCodec.ParsedHeader parsed = EnvelopeHeaderCodec.ReadHeader(envelope, opts, enforceRfc9106Floor: false);
         return parsed.ToHeaderInfo();
+    }
+
+    #endregion
+
+    #region Signature Verification (Without DEK)
+
+    /// <summary>
+    /// Verifies an embedded post-quantum <c>"GSIG"</c> signature trailer without requiring any DEK or recipient credential.
+    /// Returns <c>true</c> only when <see cref="EnvelopeFlags.HasSignatureTrailer"/> is set, a signer in
+    /// <paramref name="expectedSigners"/> matches and passes verification, and exact EOF holds.
+    /// Returns <c>false</c> on unsigned envelopes or signature/signer mismatch.
+    /// Throws <see cref="CryptographicException"/> on unknown header flags, malformed chunks, truncated/corrupt trailers, or trailing bytes.
+    /// </summary>
+    public static bool VerifySignature(
+        ReadOnlySpan<byte> envelope,
+        EnvelopeVerifierSet expectedSigners,
+        EnvelopeDecryptionOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(expectedSigners);
+        expectedSigners.ThrowIfDisposed();
+
+        EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
+        EnvelopeHeaderCodec.ParsedHeader header = EnvelopeHeaderCodec.ParseHeader(envelope, opts, enforceRfc9106Floor: false);
+        if (!header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> payload = envelope.Slice(header.TotalHeaderBytes);
+        if (!TryPreScanChunks(payload, header.ChunkSize, hasSignatureTrailer: true, out _, out int trailerOffset))
+        {
+            throw EnvelopeConstants.CreateAuthException();
+        }
+
+        return EnvelopeTrailerCodec.VerifySpanSignature(payload, trailerOffset, header, expectedSigners);
+    }
+
+    /// <summary>
+    /// Convenience overload verifying an embedded <c>"GSIG"</c> signature trailer against a single sender public key without any DEK.
+    /// </summary>
+    public static bool VerifySignature(
+        ReadOnlySpan<byte> envelope,
+        SignatureAlgorithm algorithm,
+        ReadOnlySpan<byte> signerPublicKey,
+        EnvelopeDecryptionOptions? options = null)
+    {
+        using var verifiers = new EnvelopeVerifierSet();
+        verifiers.AddSigner(algorithm, signerPublicKey);
+        return VerifySignature(envelope, verifiers, options);
+    }
+
+    /// <summary>
+    /// Streams-verifies an embedded post-quantum <c>"GSIG"</c> signature trailer without requiring any DEK or recipient credential.
+    /// </summary>
+    public static bool VerifySignature(
+        Stream envelope,
+        EnvelopeVerifierSet expectedSigners,
+        EnvelopeDecryptionOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        if (!envelope.CanRead)
+            throw new ArgumentException("Envelope stream must be readable.", nameof(envelope));
+        ArgumentNullException.ThrowIfNull(expectedSigners);
+        expectedSigners.ThrowIfDisposed();
+
+        EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
+        EnvelopeHeaderCodec.ParsedHeader header = EnvelopeHeaderCodec.ReadHeader(envelope, opts, enforceRfc9106Floor: false);
+        if (!header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            return false;
+        }
+
+        return EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderSync(envelope, header, expectedSigners);
+    }
+
+    /// <summary>
+    /// Asynchronously streams-verifies an embedded post-quantum <c>"GSIG"</c> signature trailer without requiring any DEK or recipient credential.
+    /// </summary>
+    public static Task<bool> VerifySignatureAsync(
+        Stream envelope,
+        EnvelopeVerifierSet expectedSigners,
+        EnvelopeDecryptionOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        if (!envelope.CanRead)
+            throw new ArgumentException("Envelope stream must be readable.", nameof(envelope));
+        ArgumentNullException.ThrowIfNull(expectedSigners);
+        expectedSigners.ThrowIfDisposed();
+
+        EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
+        opts.Validate();
+        return VerifySignatureAsyncCore(envelope, expectedSigners, opts, cancellationToken);
+    }
+
+    private static async Task<bool> VerifySignatureAsyncCore(
+        Stream envelope,
+        EnvelopeVerifierSet expectedSigners,
+        EnvelopeDecryptionOptions opts,
+        CancellationToken cancellationToken)
+    {
+        EnvelopeHeaderCodec.ParsedHeader header = await EnvelopeHeaderCodec.ReadHeaderAsync(
+            envelope,
+            opts,
+            enforceRfc9106Floor: false,
+            cancellationToken).ConfigureAwait(false);
+        if (!header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            return false;
+        }
+
+        return await EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderAsync(envelope, header, expectedSigners, cancellationToken).ConfigureAwait(false);
     }
 
     #endregion
@@ -228,6 +375,8 @@ public static class GlacierEnvelope
         Span<byte> payloadKey = stackalloc byte[EnvelopeConstants.DekSize];
         Span<byte> chunkAad = stackalloc byte[45];
         Span<byte> nonceBuf = stackalloc byte[24];
+        Span<byte> signatureTranscript = stackalloc byte[32];
+        Blake3Hasher? chunkHasher = null;
 
         try
         {
@@ -242,6 +391,12 @@ public static class GlacierEnvelope
                 envelopeId,
                 callerAadDigest,
                 destination);
+
+            if (opts.SigningCredentials is not null)
+            {
+                ReadOnlySpan<byte> headerMac = destination.Slice(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize);
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(headerMac);
+            }
 
             EnvelopeKeySchedule.ExtractImmutableHeaderParams(
                 destination.Slice(0, EnvelopeConstants.FixedHeaderSize),
@@ -267,43 +422,59 @@ public static class GlacierEnvelope
                     headerAadDigest,
                     nonce,
                     chunkAad,
+                    chunkHasher,
                     destination.Slice(outOffset),
                     out int chunkWritten);
                 outOffset += chunkWritten;
-                return outOffset;
+            }
+            else
+            {
+                while (inOffset < plaintext.Length)
+                {
+                    int remaining = plaintext.Length - inOffset;
+                    int take = Math.Min(opts.ChunkSize, remaining);
+                    bool isFinal = (inOffset + take) == plaintext.Length;
+
+                    WriteEncryptedChunkToSpan(
+                        cipher,
+                        plaintext.Slice(inOffset, take),
+                        chunkIndex,
+                        isFinal,
+                        envelopeId,
+                        headerAadDigest,
+                        nonce,
+                        chunkAad,
+                        chunkHasher,
+                        destination.Slice(outOffset),
+                        out int chunkWritten);
+
+                    inOffset += take;
+                    outOffset += chunkWritten;
+                    chunkIndex = checked(chunkIndex + 1);
+                }
             }
 
-            while (inOffset < plaintext.Length)
+            if (opts.SigningCredentials is not null && chunkHasher is not null)
             {
-                int remaining = plaintext.Length - inOffset;
-                int take = Math.Min(opts.ChunkSize, remaining);
-                bool isFinal = (inOffset + take) == plaintext.Length;
-
-                WriteEncryptedChunkToSpan(
-                    cipher,
-                    plaintext.Slice(inOffset, take),
-                    chunkIndex,
-                    isFinal,
+                ReadOnlySpan<byte> headerMac = destination.Slice(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize);
+                EnvelopeTrailerCodec.FinalizeSignatureTranscript(chunkHasher, headerMac, signatureTranscript);
+                outOffset += EnvelopeTrailerCodec.BuildTrailer(
+                    opts.SigningCredentials,
                     envelopeId,
-                    headerAadDigest,
-                    nonce,
-                    chunkAad,
-                    destination.Slice(outOffset),
-                    out int chunkWritten);
-
-                inOffset += take;
-                outOffset += chunkWritten;
-                chunkIndex = checked(chunkIndex + 1);
+                    signatureTranscript,
+                    destination.Slice(outOffset));
             }
 
             return outOffset;
         }
         finally
         {
+            chunkHasher?.Dispose();
             CryptographicOperations.ZeroMemory(dek);
             CryptographicOperations.ZeroMemory(payloadKey);
             CryptographicOperations.ZeroMemory(nonceBuf);
             CryptographicOperations.ZeroMemory(chunkAad);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -316,6 +487,7 @@ public static class GlacierEnvelope
         ReadOnlySpan<byte> headerAadDigest32,
         Span<byte> nonce,
         Span<byte> chunkAad45,
+        Blake3Hasher? chunkHasher,
         Span<byte> dest,
         out int bytesWritten)
     {
@@ -332,6 +504,11 @@ public static class GlacierEnvelope
         Span<byte> tagDest = dest.Slice(5 + plainChunk.Length, EnvelopeConstants.AeadTagSize);
 
         cipher.Encrypt(plainChunk, chunkAad45, nonce, ctDest, tagDest);
+        if (chunkHasher is not null)
+        {
+            EnvelopeTrailerCodec.AppendChunkToTranscript(chunkHasher, chunkIndex, flags, len, nonce, ctDest, tagDest);
+        }
+
         bytesWritten = EnvelopeConstants.ChunkFrameOverhead + plainChunk.Length;
     }
 
@@ -351,19 +528,19 @@ public static class GlacierEnvelope
             throw new ArgumentException("At least one credential is required.", nameof(credentials));
 
         EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
-        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong) = PrepareSpanDecryption(envelope, opts);
+        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong, int trailerOffset) = PrepareSpanDecryption(envelope, opts);
 
         if (totalPlaintextLong > Array.MaxLength)
             throw EnvelopeConstants.CreateAuthException();
 
         byte[] output = totalPlaintextLong == 0 ? Array.Empty<byte>() : new byte[(int)totalPlaintextLong];
-        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, output, credentials, associatedData, throwOnFailure: true, out _);
+        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, trailerOffset, output, credentials, associatedData, opts, throwOnFailure: true, out _);
         return output;
     }
 
     /// <summary>
     /// Authenticates and decrypts <paramref name="envelope"/> into <paramref name="destination"/>.
-    /// Zero plaintext bytes are written to <paramref name="destination"/> unless the entire envelope authenticates.
+    /// Zero plaintext bytes are written to <paramref name="destination"/> unless the entire envelope (including any <c>"GSIG"</c> signature trailer) authenticates.
     /// </summary>
     public static int Decrypt(
         ReadOnlySpan<byte> envelope,
@@ -379,14 +556,14 @@ public static class GlacierEnvelope
             throw new ArgumentException("Envelope and destination buffers must not overlap.", nameof(destination));
 
         EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
-        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong) = PrepareSpanDecryption(envelope, opts);
+        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong, int trailerOffset) = PrepareSpanDecryption(envelope, opts);
 
         if (destination.Length < totalPlaintextLong)
         {
             throw new ArgumentException($"Destination buffer too small ({destination.Length} B < {totalPlaintextLong} B).", nameof(destination));
         }
 
-        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, destination, credentials, associatedData, throwOnFailure: true, out int written);
+        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, trailerOffset, destination, credentials, associatedData, opts, throwOnFailure: true, out int written);
         return written;
     }
 
@@ -414,14 +591,14 @@ public static class GlacierEnvelope
 
         try
         {
-            (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong) = PrepareSpanDecryption(envelope, opts);
+            (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong, int trailerOffset) = PrepareSpanDecryption(envelope, opts);
             if (destination.Length < totalPlaintextLong)
             {
                 bytesWritten = 0;
                 return false;
             }
 
-            return DecryptSpanWithHeader(envelope, header, totalPlaintextLong, destination, credentials, associatedData, throwOnFailure: false, out bytesWritten);
+            return DecryptSpanWithHeader(envelope, header, totalPlaintextLong, trailerOffset, destination, credentials, associatedData, opts, throwOnFailure: false, out bytesWritten);
         }
         catch (CryptographicException)
         {
@@ -466,27 +643,40 @@ public static class GlacierEnvelope
         return Decrypt(envelope, creds, associatedData, options);
     }
 
-    private static (EnvelopeHeaderCodec.ParsedHeader Header, long TotalPlaintext) PrepareSpanDecryption(
+    private static (EnvelopeHeaderCodec.ParsedHeader Header, long TotalPlaintext, int TrailerOffset) PrepareSpanDecryption(
         ReadOnlySpan<byte> envelope,
-        EnvelopeDecryptionOptions opts)
+        EnvelopeDecryptionOptions opts,
+        bool validateSignaturePolicy = true)
     {
         EnvelopeHeaderCodec.ParsedHeader header = EnvelopeHeaderCodec.ParseHeader(
             envelope,
             opts,
             enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting);
 
+        if (validateSignaturePolicy)
+        {
+            EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
+        }
+
         ReadOnlySpan<byte> payload = envelope.Slice(header.TotalHeaderBytes);
-        if (!TryPreScanChunks(payload, header.ChunkSize, out long totalPlaintext))
+        bool hasSig = header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
+        if (!TryPreScanChunks(payload, header.ChunkSize, hasSig, out long totalPlaintext, out int trailerOffset))
         {
             throw EnvelopeConstants.CreateAuthException();
         }
 
-        return (header, totalPlaintext);
+        return (header, totalPlaintext, trailerOffset);
     }
 
-    private static bool TryPreScanChunks(ReadOnlySpan<byte> payload, int chunkSize, out long totalPlaintextLength)
+    private static bool TryPreScanChunks(
+        ReadOnlySpan<byte> payload,
+        int chunkSize,
+        bool hasSignatureTrailer,
+        out long totalPlaintextLength,
+        out int trailerOffset)
     {
         totalPlaintextLength = 0;
+        trailerOffset = 0;
         if (payload.Length < EnvelopeConstants.ChunkFrameOverhead)
         {
             return false;
@@ -530,7 +720,13 @@ public static class GlacierEnvelope
 
             if (flags == 0x01)
             {
-                return offset == payload.Length;
+                if (!hasSignatureTrailer)
+                {
+                    return offset == payload.Length;
+                }
+
+                trailerOffset = offset;
+                return EnvelopeTrailerCodec.TryValidateTrailerStructureSpan(payload.Slice(offset), out _, out _, out _);
             }
         }
 
@@ -541,9 +737,11 @@ public static class GlacierEnvelope
         ReadOnlySpan<byte> envelope,
         EnvelopeHeaderCodec.ParsedHeader header,
         long totalPlaintextLong,
+        int trailerOffset,
         Span<byte> destination,
         EnvelopeCredentialSet credentials,
         ReadOnlySpan<byte> associatedData,
+        EnvelopeDecryptionOptions opts,
         bool throwOnFailure,
         out int bytesWritten)
     {
@@ -553,10 +751,13 @@ public static class GlacierEnvelope
         Span<byte> payloadKey = stackalloc byte[EnvelopeConstants.DekSize];
         Span<byte> chunkAad = stackalloc byte[45];
         Span<byte> nonceBuf = stackalloc byte[24];
+        Span<byte> signatureTranscript = stackalloc byte[32];
 
         SlabLease slabLease = default;
         SecureMemory? largeStaging = null;
+        Blake3Hasher? chunkHasher = null;
         int totalPlaintext = (int)totalPlaintextLong;
+        bool hasSig = header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
 
         try
         {
@@ -565,6 +766,11 @@ public static class GlacierEnvelope
 
             EnvelopeKeySchedule.ComputeHeaderAadDigest(header.ImmutableHeaderParams, callerAadDigest, headerAadDigest);
             EnvelopeKeySchedule.DerivePayloadKey(dek, header.EnvelopeId, payloadKey);
+
+            if (hasSig && opts.ExpectedSigners is not null)
+            {
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(header.HeaderMac);
+            }
 
             Span<byte> staging = Span<byte>.Empty;
             if (totalPlaintext > 0)
@@ -593,7 +799,8 @@ public static class GlacierEnvelope
             {
                 byte flags = payload[pOffset];
                 bool isFinal = flags == 0x01;
-                int len = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pOffset + 1, 4));
+                uint lenU = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pOffset + 1, 4));
+                int len = (int)lenU;
                 pOffset += 5;
 
                 ReadOnlySpan<byte> ct = payload.Slice(pOffset, len);
@@ -602,7 +809,7 @@ public static class GlacierEnvelope
                 pOffset += EnvelopeConstants.AeadTagSize;
 
                 EnvelopeKeySchedule.BuildChunkNonce(cipher.Algorithm, header.EnvelopeId, chunkIndex, isFinal, nonce);
-                EnvelopeKeySchedule.BuildChunkAad(headerAadDigest, chunkIndex, flags, (uint)len, chunkAad);
+                EnvelopeKeySchedule.BuildChunkAad(headerAadDigest, chunkIndex, flags, lenU, chunkAad);
 
                 Span<byte> ptDest = len == 0 ? Span<byte>.Empty : staging.Slice(outOffset, len);
                 if (!cipher.Decrypt(ct, chunkAad, nonce, tag, ptDest))
@@ -613,6 +820,11 @@ public static class GlacierEnvelope
                     return false;
                 }
 
+                if (chunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.AppendChunkToTranscript(chunkHasher, chunkIndex, flags, lenU, nonce, ct, tag);
+                }
+
                 outOffset += len;
                 chunkIndex = checked(chunkIndex + 1);
 
@@ -620,7 +832,24 @@ public static class GlacierEnvelope
                     break;
             }
 
-            // Tag-Before-Release: copy to caller destination ONLY after 100% authentication succeeds
+            if (hasSig)
+            {
+                ReadOnlySpan<byte> trailerSlice = payload.Slice(trailerOffset);
+                if (chunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.FinalizeSignatureTranscript(chunkHasher, header.HeaderMac, signatureTranscript);
+                }
+
+                if (!EnvelopeTrailerCodec.VerifyParsedTrailerSpan(trailerSlice, header.EnvelopeId, signatureTranscript, opts.ExpectedSigners))
+                {
+                    if (throwOnFailure)
+                        throw EnvelopeConstants.CreateAuthException();
+                    bytesWritten = 0;
+                    return false;
+                }
+            }
+
+            // Tag-and-Signature-Before-Release: copy to caller destination ONLY after 100% authentication + signature verification succeeds
             if (totalPlaintext > 0)
             {
                 staging.CopyTo(destination);
@@ -636,12 +865,14 @@ public static class GlacierEnvelope
         }
         finally
         {
+            chunkHasher?.Dispose();
             slabLease.Dispose();
             largeStaging?.Dispose();
             CryptographicOperations.ZeroMemory(dek);
             CryptographicOperations.ZeroMemory(payloadKey);
             CryptographicOperations.ZeroMemory(nonceBuf);
             CryptographicOperations.ZeroMemory(chunkAad);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -758,14 +989,22 @@ public static class GlacierEnvelope
         Span<byte> chunkAad = stackalloc byte[45];
         Span<byte> nonceBuf = stackalloc byte[24];
         Span<byte> lookahead = stackalloc byte[1];
+        Span<byte> signatureTranscript = stackalloc byte[32];
 
         SlabLease ptLease = UnmanagedSlabPool.Shared.Rent(opts.ChunkSize);
         SlabLease ctLease = UnmanagedSlabPool.Shared.Rent(opts.ChunkSize);
+        Blake3Hasher? chunkHasher = null;
 
         try
         {
             EnvelopeHeaderCodec.BuildHeader(recipients, opts, dek32, envelopeId16, callerAadDigest32, headerBuf);
             destination.Write(headerBuf);
+
+            ReadOnlySpan<byte> headerMac = headerBuf.AsSpan(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize);
+            if (opts.SigningCredentials is not null)
+            {
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(headerMac);
+            }
 
             EnvelopeKeySchedule.ExtractImmutableHeaderParams(headerBuf.AsSpan(0, EnvelopeConstants.FixedHeaderSize), immutable34);
             EnvelopeKeySchedule.ComputeHeaderAadDigest(immutable34, callerAadDigest32, headerAadDigest);
@@ -825,6 +1064,11 @@ public static class GlacierEnvelope
 
                 cipher.Encrypt(ptSlice, chunkAad, nonce, ctSlice, tag);
 
+                if (chunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.AppendChunkToTranscript(chunkHasher, chunkIndex, flags, (uint)bytesRead, nonce, ctSlice, tag);
+                }
+
                 destination.Write(chunkHdr);
                 if (bytesRead > 0)
                     destination.Write(ctSlice);
@@ -835,9 +1079,18 @@ public static class GlacierEnvelope
 
                 chunkIndex = checked(chunkIndex + 1);
             }
+
+            if (opts.SigningCredentials is not null && chunkHasher is not null)
+            {
+                EnvelopeTrailerCodec.FinalizeSignatureTranscript(chunkHasher, headerMac, signatureTranscript);
+                byte[] trailerBuf = new byte[EnvelopeTrailerCodec.GetTrailerByteLength(opts.SigningCredentials)];
+                int writtenTrailer = EnvelopeTrailerCodec.BuildTrailer(opts.SigningCredentials, envelopeId16, signatureTranscript, trailerBuf);
+                destination.Write(trailerBuf.AsSpan(0, writtenTrailer));
+            }
         }
         finally
         {
+            chunkHasher?.Dispose();
             ptLease.Dispose();
             ctLease.Dispose();
             CryptographicOperations.ZeroMemory(payloadKey);
@@ -845,6 +1098,7 @@ public static class GlacierEnvelope
             CryptographicOperations.ZeroMemory(chunkAad);
             CryptographicOperations.ZeroMemory(tag);
             CryptographicOperations.ZeroMemory(lookahead);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -870,6 +1124,8 @@ public static class GlacierEnvelope
 
         int headerLen = EnvelopeHeaderCodec.ComputeHeaderByteLength(recipients);
         byte[] headerBuf = new byte[headerLen];
+        byte[] signatureTranscript = new byte[32];
+        Blake3Hasher? chunkHasher = null;
 
         try
         {
@@ -878,6 +1134,12 @@ public static class GlacierEnvelope
             EnvelopeKeySchedule.ComputeCallerAadDigest(associatedData.Span, callerAadDigest);
 
             EnvelopeHeaderCodec.BuildHeader(recipients, opts, dekMem.ReadOnlySpan, envelopeId, callerAadDigest, headerBuf);
+
+            ReadOnlySpan<byte> headerMacSpan = headerBuf.AsSpan(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize);
+            if (opts.SigningCredentials is not null)
+            {
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(headerMacSpan);
+            }
 
             byte[] immutable34 = new byte[EnvelopeConstants.ImmutableHeaderParamsSize];
             EnvelopeKeySchedule.ExtractImmutableHeaderParams(headerBuf.AsSpan(0, EnvelopeConstants.FixedHeaderSize), immutable34);
@@ -937,7 +1199,8 @@ public static class GlacierEnvelope
                     envelopeId,
                     headerAadDigest,
                     chunkHdr,
-                    tag);
+                    tag,
+                    chunkHasher);
 
                 await destination.WriteAsync(chunkHdr, cancellationToken).ConfigureAwait(false);
                 if (bytesRead > 0)
@@ -949,10 +1212,23 @@ public static class GlacierEnvelope
 
                 chunkIndex = checked(chunkIndex + 1);
             }
+
+            if (opts.SigningCredentials is not null && chunkHasher is not null)
+            {
+                EnvelopeTrailerCodec.FinalizeSignatureTranscript(
+                    chunkHasher,
+                    headerBuf.AsSpan(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize),
+                    signatureTranscript);
+                byte[] trailerBuf = new byte[EnvelopeTrailerCodec.GetTrailerByteLength(opts.SigningCredentials)];
+                int writtenTrailer = EnvelopeTrailerCodec.BuildTrailer(opts.SigningCredentials, envelopeId, signatureTranscript, trailerBuf);
+                await destination.WriteAsync(trailerBuf.AsMemory(0, writtenTrailer), cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {
+            chunkHasher?.Dispose();
             CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -967,7 +1243,8 @@ public static class GlacierEnvelope
         ReadOnlySpan<byte> envelopeId16,
         ReadOnlySpan<byte> headerAadDigest32,
         Span<byte> chunkHdr5,
-        Span<byte> tag48)
+        Span<byte> tag48,
+        Blake3Hasher? chunkHasher = null)
     {
         Span<byte> nonce = stackalloc byte[nonceLen];
         Span<byte> chunkAad = stackalloc byte[45];
@@ -983,6 +1260,11 @@ public static class GlacierEnvelope
             ReadOnlySpan<byte> ptSlice = bytesRead == 0 ? ReadOnlySpan<byte>.Empty : ptBuf.Slice(0, bytesRead);
             Span<byte> ctSlice = bytesRead == 0 ? Span<byte>.Empty : ctBuf.Slice(0, bytesRead);
             cipher.Encrypt(ptSlice, chunkAad, nonce, ctSlice, tag48);
+
+            if (chunkHasher is not null)
+            {
+                EnvelopeTrailerCodec.AppendChunkToTranscript(chunkHasher, chunkIndex, flags, (uint)bytesRead, nonce, ctSlice, tag48);
+            }
         }
         finally
         {
@@ -1014,7 +1296,22 @@ public static class GlacierEnvelope
             opts,
             enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting);
 
-        DecryptStreamWithHeader(envelope, destination, header, credentials, associatedData);
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
+
+        bool sigPreVerified = false;
+        if (header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) && envelope.CanSeek)
+        {
+            long afterHeaderPos = envelope.Position;
+            if (!EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderSync(envelope, header, opts.ExpectedSigners))
+            {
+                throw EnvelopeConstants.CreateAuthException();
+            }
+
+            envelope.Position = afterHeaderPos;
+            sigPreVerified = true;
+        }
+
+        DecryptStreamWithHeader(envelope, destination, header, credentials, associatedData, opts, sigPreVerified);
     }
 
     /// <summary>Convenience overload: streams-decrypts <paramref name="envelope"/> using a <see cref="KemKeyPair"/>.</summary>
@@ -1080,7 +1377,9 @@ public static class GlacierEnvelope
         Stream destination,
         EnvelopeHeaderCodec.ParsedHeader header,
         EnvelopeCredentialSet credentials,
-        ReadOnlySpan<byte> associatedData)
+        ReadOnlySpan<byte> associatedData,
+        EnvelopeDecryptionOptions opts,
+        bool sigPreVerified)
     {
         Span<byte> callerAadDigest = stackalloc byte[32];
         Span<byte> headerAadDigest = stackalloc byte[32];
@@ -1091,9 +1390,12 @@ public static class GlacierEnvelope
         Span<byte> chunkAad = stackalloc byte[45];
         Span<byte> nonceBuf = stackalloc byte[24];
         Span<byte> eofProbe = stackalloc byte[1];
+        Span<byte> signatureTranscript = stackalloc byte[32];
 
         SlabLease ctLease = default;
         SlabLease ptLease = default;
+        Blake3Hasher? chunkHasher = null;
+        bool hasSig = header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
 
         try
         {
@@ -1102,6 +1404,11 @@ public static class GlacierEnvelope
 
             EnvelopeKeySchedule.ComputeHeaderAadDigest(header.ImmutableHeaderParams, callerAadDigest, headerAadDigest);
             EnvelopeKeySchedule.DerivePayloadKey(dek, header.EnvelopeId, payloadKey);
+
+            if (hasSig && !sigPreVerified && opts.ExpectedSigners is not null)
+            {
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(header.HeaderMac);
+            }
 
             ctLease = UnmanagedSlabPool.Shared.Rent(header.ChunkSize);
             ptLease = UnmanagedSlabPool.Shared.Rent(header.ChunkSize);
@@ -1138,13 +1445,34 @@ public static class GlacierEnvelope
                 if (!cipher.Decrypt(ctSlice, chunkAad, nonce, tag, ptSlice))
                     throw EnvelopeConstants.CreateAuthException();
 
-                if (isFinal)
+                if (chunkHasher is not null)
                 {
-                    if (envelope.Read(eofProbe) != 0)
-                        throw EnvelopeConstants.CreateAuthException();
+                    EnvelopeTrailerCodec.AppendChunkToTranscript(chunkHasher, chunkIndex, flags, lenU, nonce, ctSlice, tag);
                 }
 
-                // Tag-Before-Release: only write plaintext after chunk tag (and EOF if final) succeeded
+                if (isFinal)
+                {
+                    if (!hasSig)
+                    {
+                        if (envelope.Read(eofProbe) != 0)
+                            throw EnvelopeConstants.CreateAuthException();
+                    }
+                    else
+                    {
+                        if (chunkHasher is not null)
+                        {
+                            EnvelopeTrailerCodec.FinalizeSignatureTranscript(chunkHasher, header.HeaderMac, signatureTranscript);
+                        }
+
+                        EnvelopeVerifierSet? verifiers = sigPreVerified ? null : opts.ExpectedSigners;
+                        if (!EnvelopeTrailerCodec.ReadAndVerifyTrailerSync(envelope, header.EnvelopeId, signatureTranscript, verifiers))
+                        {
+                            throw EnvelopeConstants.CreateAuthException();
+                        }
+                    }
+                }
+
+                // Tag-and-Signature-Before-Release: only write plaintext after chunk tag (and trailer/EOF if final) succeeded
                 if (len > 0)
                     destination.Write(ptSlice);
 
@@ -1156,6 +1484,7 @@ public static class GlacierEnvelope
         }
         finally
         {
+            chunkHasher?.Dispose();
             ctLease.Dispose();
             ptLease.Dispose();
             CryptographicOperations.ZeroMemory(dek);
@@ -1163,6 +1492,7 @@ public static class GlacierEnvelope
             CryptographicOperations.ZeroMemory(nonceBuf);
             CryptographicOperations.ZeroMemory(chunkAad);
             CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -1180,6 +1510,22 @@ public static class GlacierEnvelope
             enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting,
             cancellationToken).ConfigureAwait(false);
 
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
+
+        bool hasSig = header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
+        bool sigPreVerified = false;
+        if (hasSig && envelope.CanSeek)
+        {
+            long afterHeaderPos = envelope.Position;
+            if (!await EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderAsync(envelope, header, opts.ExpectedSigners, cancellationToken).ConfigureAwait(false))
+            {
+                throw EnvelopeConstants.CreateAuthException();
+            }
+
+            envelope.Position = afterHeaderPos;
+            sigPreVerified = true;
+        }
+
         using var dekMem = new SecureMemory(EnvelopeConstants.DekSize);
         using var payloadKeyMem = new SecureMemory(EnvelopeConstants.DekSize);
         using var ctBuffer = new SecureBuffer(header.ChunkSize);
@@ -1190,6 +1536,9 @@ public static class GlacierEnvelope
         byte[] chunkHdr = new byte[5];
         byte[] tag = new byte[EnvelopeConstants.AeadTagSize];
         byte[] eofProbe = new byte[1];
+        byte[] nonceBuf = new byte[header.AeadAlgorithm == CommittingAeadAlgorithm.XChaCha20Poly1305 ? 24 : 12];
+        byte[] signatureTranscript = new byte[32];
+        Blake3Hasher? chunkHasher = null;
 
         try
         {
@@ -1197,6 +1546,11 @@ public static class GlacierEnvelope
             EnvelopeHeaderCodec.UnwrapDekAndVerifyHeaderMac(header, credentials, callerAadDigest, dekMem.Span);
             EnvelopeKeySchedule.ComputeHeaderAadDigest(header.ImmutableHeaderParams, callerAadDigest, headerAadDigest);
             EnvelopeKeySchedule.DerivePayloadKey(dekMem.ReadOnlySpan, header.EnvelopeId, payloadKeyMem.Span);
+
+            if (hasSig && !sigPreVerified && opts.ExpectedSigners is not null)
+            {
+                chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(header.HeaderMac);
+            }
 
             using var cipher = new CommittingAeadCipher(payloadKeyMem.ReadOnlySpan, header.AeadAlgorithm);
             int nonceLen = cipher.NonceSizeInBytes;
@@ -1234,11 +1588,42 @@ public static class GlacierEnvelope
                     headerAadDigest,
                     tag);
 
+                if (chunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.UpdateTranscriptForAsyncChunkSync(
+                        chunkHasher,
+                        header.AeadAlgorithm,
+                        header.EnvelopeId,
+                        chunkIndex,
+                        flags,
+                        isFinal,
+                        lenU,
+                        nonceBuf,
+                        ctBuffer.Span,
+                        tag);
+                }
+
                 if (isFinal)
                 {
-                    int extra = await envelope.ReadAsync(eofProbe, cancellationToken).ConfigureAwait(false);
-                    if (extra != 0)
-                        throw EnvelopeConstants.CreateAuthException();
+                    if (!hasSig)
+                    {
+                        int extra = await envelope.ReadAsync(eofProbe, cancellationToken).ConfigureAwait(false);
+                        if (extra != 0)
+                            throw EnvelopeConstants.CreateAuthException();
+                    }
+                    else
+                    {
+                        if (chunkHasher is not null)
+                        {
+                            EnvelopeTrailerCodec.FinalizeSignatureTranscript(chunkHasher, header.HeaderMac, signatureTranscript);
+                        }
+
+                        EnvelopeVerifierSet? verifiers = sigPreVerified ? null : opts.ExpectedSigners;
+                        if (!await EnvelopeTrailerCodec.ReadAndVerifyTrailerAsync(envelope, header.EnvelopeId, signatureTranscript, verifiers, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw EnvelopeConstants.CreateAuthException();
+                        }
+                    }
                 }
 
                 if (len > 0)
@@ -1254,7 +1639,10 @@ public static class GlacierEnvelope
         }
         finally
         {
+            chunkHasher?.Dispose();
             CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(nonceBuf);
+            CryptographicOperations.ZeroMemory(signatureTranscript);
         }
     }
 
@@ -1318,7 +1706,23 @@ public static class GlacierEnvelope
             throw new ArgumentException("At least one credential is required.", nameof(credentials));
 
         EnvelopeDecryptionOptions opts = options ?? new EnvelopeDecryptionOptions();
-        (EnvelopeHeaderCodec.ParsedHeader header, _) = PrepareSpanDecryption(envelope, opts);
+        EnvelopeHeaderCodec.ParsedHeader header = EnvelopeHeaderCodec.ParseHeader(
+            envelope,
+            opts,
+            enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting);
+
+        if (header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            throw new NotSupportedException("RewrapRecipients cannot modify recipients on a signed GlacierEnvelope because HeaderMac is bound into the sender signature. Use RotateDataKey instead.");
+        }
+
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
+
+        ReadOnlySpan<byte> payload = envelope.Slice(header.TotalHeaderBytes);
+        if (!TryPreScanChunks(payload, header.ChunkSize, hasSignatureTrailer: false, out _, out _))
+        {
+            throw EnvelopeConstants.CreateAuthException();
+        }
 
         var rewrapEncOpts = new EnvelopeEncryptionOptions
         {
@@ -1328,7 +1732,6 @@ public static class GlacierEnvelope
         };
 
         int newHeaderLen = EnvelopeHeaderCodec.ComputeHeaderByteLength(newRecipients);
-        ReadOnlySpan<byte> payload = envelope.Slice(header.TotalHeaderBytes);
 
         Span<byte> callerAadDigest = stackalloc byte[32];
         Span<byte> headerAadDigest = stackalloc byte[32];
@@ -1419,6 +1822,13 @@ public static class GlacierEnvelope
             source,
             opts,
             enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting);
+
+        if (header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            throw new NotSupportedException("RewrapRecipients cannot modify recipients on a signed GlacierEnvelope because HeaderMac is bound into the sender signature. Use RotateDataKey instead.");
+        }
+
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
 
         var rewrapEncOpts = new EnvelopeEncryptionOptions
         {
@@ -1550,6 +1960,13 @@ public static class GlacierEnvelope
             enforceRfc9106Floor: !opts.AllowUnsafeWeakArgon2idForTesting,
             cancellationToken).ConfigureAwait(false);
 
+        if (header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+        {
+            throw new NotSupportedException("RewrapRecipients cannot modify recipients on a signed GlacierEnvelope because HeaderMac is bound into the sender signature. Use RotateDataKey instead.");
+        }
+
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(header.Flags, opts);
+
         var rewrapEncOpts = new EnvelopeEncryptionOptions
         {
             AeadAlgorithm = header.AeadAlgorithm,
@@ -1659,7 +2076,7 @@ public static class GlacierEnvelope
             throw new ArgumentException("At least one credential is required.", nameof(credentials));
 
         EnvelopeDecryptionOptions decOpts = decryptionOptions ?? new EnvelopeDecryptionOptions();
-        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong) = PrepareSpanDecryption(envelope, decOpts);
+        (EnvelopeHeaderCodec.ParsedHeader header, long totalPlaintextLong, int trailerOffset) = PrepareSpanDecryption(envelope, decOpts);
 
         EnvelopeEncryptionOptions encOpts = encryptionOptions ?? new EnvelopeEncryptionOptions
         {
@@ -1669,6 +2086,13 @@ public static class GlacierEnvelope
         };
         encOpts.Validate();
 
+        if (header.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) &&
+            encOpts.SigningCredentials is null &&
+            !encOpts.AllowDropSignatureOnRotate)
+        {
+            throw new InvalidOperationException("Rotating a signed GlacierEnvelope without EncryptionOptions.SigningCredentials would silently drop the sender signature. Supply SigningCredentials or set AllowDropSignatureOnRotate = true.");
+        }
+
         if (totalPlaintextLong > Array.MaxLength)
             throw EnvelopeConstants.CreateAuthException();
 
@@ -1676,7 +2100,7 @@ public static class GlacierEnvelope
         using var ptMem = ptLen > 0 ? new SecureMemory(ptLen) : null;
         Span<byte> ptSpan = ptMem is null ? Span<byte>.Empty : ptMem.Span;
 
-        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, ptSpan, credentials, associatedData, throwOnFailure: true, out _);
+        DecryptSpanWithHeader(envelope, header, totalPlaintextLong, trailerOffset, ptSpan, credentials, associatedData, decOpts, throwOnFailure: true, out _);
         return Encrypt(ptSpan, newRecipients, associatedData, encOpts);
     }
 
@@ -1705,6 +2129,8 @@ public static class GlacierEnvelope
             decOpts,
             enforceRfc9106Floor: !decOpts.AllowUnsafeWeakArgon2idForTesting);
 
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(srcHeader.Flags, decOpts);
+
         EnvelopeEncryptionOptions encOpts = encryptionOptions ?? new EnvelopeEncryptionOptions
         {
             AeadAlgorithm = srcHeader.AeadAlgorithm,
@@ -1713,8 +2139,28 @@ public static class GlacierEnvelope
         };
         encOpts.Validate();
 
-        using var bridgeStream = new EnvelopeRekeyPipeStream(destination, newRecipients, associatedData.ToArray(), encOpts);
-        DecryptStreamWithHeader(source, bridgeStream, srcHeader, credentials, associatedData);
+        if (srcHeader.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) &&
+            encOpts.SigningCredentials is null &&
+            !encOpts.AllowDropSignatureOnRotate)
+        {
+            throw new InvalidOperationException("Rotating a signed GlacierEnvelope without EncryptionOptions.SigningCredentials would silently drop the sender signature. Supply SigningCredentials or set AllowDropSignatureOnRotate = true.");
+        }
+
+        bool sigPreVerified = false;
+        if (srcHeader.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) && source.CanSeek)
+        {
+            long afterHeaderPos = source.Position;
+            if (!EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderSync(source, srcHeader, decOpts.ExpectedSigners))
+            {
+                throw EnvelopeConstants.CreateAuthException();
+            }
+
+            source.Position = afterHeaderPos;
+            sigPreVerified = true;
+        }
+
+        using var bridgeStream = new EnvelopeRekeyPipeStream(destination, newRecipients, associatedData, encOpts);
+        DecryptStreamWithHeader(source, bridgeStream, srcHeader, credentials, associatedData, decOpts, sigPreVerified);
         bridgeStream.CompleteFinalChunk();
     }
 
@@ -1779,6 +2225,8 @@ public static class GlacierEnvelope
             enforceRfc9106Floor: !decOpts.AllowUnsafeWeakArgon2idForTesting,
             cancellationToken).ConfigureAwait(false);
 
+        EnvelopeTrailerCodec.ValidateSignaturePolicyOnHeader(srcHeader.Flags, decOpts);
+
         EnvelopeEncryptionOptions encOpts = encryptionOptions ?? new EnvelopeEncryptionOptions
         {
             AeadAlgorithm = srcHeader.AeadAlgorithm,
@@ -1786,6 +2234,27 @@ public static class GlacierEnvelope
             AllowUnsafeWeakArgon2idForTesting = decOpts.AllowUnsafeWeakArgon2idForTesting
         };
         encOpts.Validate();
+
+        if (srcHeader.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) &&
+            encOpts.SigningCredentials is null &&
+            !encOpts.AllowDropSignatureOnRotate)
+        {
+            throw new InvalidOperationException("Rotating a signed GlacierEnvelope without EncryptionOptions.SigningCredentials would silently drop the sender signature. Supply SigningCredentials or set AllowDropSignatureOnRotate = true.");
+        }
+
+        bool srcHasSig = srcHeader.Flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
+        bool srcSigPreVerified = false;
+        if (srcHasSig && source.CanSeek)
+        {
+            long afterHeaderPos = source.Position;
+            if (!await EnvelopeTrailerCodec.VerifyStreamSignatureAfterHeaderAsync(source, srcHeader, decOpts.ExpectedSigners, cancellationToken).ConfigureAwait(false))
+            {
+                throw EnvelopeConstants.CreateAuthException();
+            }
+
+            source.Position = afterHeaderPos;
+            srcSigPreVerified = true;
+        }
 
         using var srcDekMem = new SecureMemory(EnvelopeConstants.DekSize);
         using var srcPayloadKeyMem = new SecureMemory(EnvelopeConstants.DekSize);
@@ -1802,9 +2271,14 @@ public static class GlacierEnvelope
         byte[] chunkHdr = new byte[5];
         byte[] tag = new byte[EnvelopeConstants.AeadTagSize];
         byte[] eofProbe = new byte[1];
+        byte[] srcNonceBuf = new byte[srcHeader.AeadAlgorithm == CommittingAeadAlgorithm.XChaCha20Poly1305 ? 24 : 12];
+        byte[] srcSignatureTranscript = new byte[32];
+        byte[] dstSignatureTranscript = new byte[32];
 
         int dstHeaderLen = EnvelopeHeaderCodec.ComputeHeaderByteLength(newRecipients);
         byte[] dstHeaderBuf = new byte[dstHeaderLen];
+        Blake3Hasher? srcChunkHasher = null;
+        Blake3Hasher? dstChunkHasher = null;
 
         try
         {
@@ -1813,9 +2287,20 @@ public static class GlacierEnvelope
             EnvelopeKeySchedule.ComputeHeaderAadDigest(srcHeader.ImmutableHeaderParams, callerAadDigest, srcHeaderAadDigest);
             EnvelopeKeySchedule.DerivePayloadKey(srcDekMem.ReadOnlySpan, srcHeader.EnvelopeId, srcPayloadKeyMem.Span);
 
+            if (srcHasSig && !srcSigPreVerified && decOpts.ExpectedSigners is not null)
+            {
+                srcChunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(srcHeader.HeaderMac);
+            }
+
             RandomNumberGenerator.Fill(dstDekMem.Span);
             RandomNumberGenerator.Fill(dstEnvelopeId);
             EnvelopeHeaderCodec.BuildHeader(newRecipients, encOpts, dstDekMem.ReadOnlySpan, dstEnvelopeId, callerAadDigest, dstHeaderBuf);
+
+            if (encOpts.SigningCredentials is not null)
+            {
+                dstChunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(
+                    dstHeaderBuf.AsSpan(dstHeaderLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize));
+            }
 
             byte[] dstImmutable34 = new byte[EnvelopeConstants.ImmutableHeaderParamsSize];
             EnvelopeKeySchedule.ExtractImmutableHeaderParams(dstHeaderBuf.AsSpan(0, EnvelopeConstants.FixedHeaderSize), dstImmutable34);
@@ -1863,11 +2348,42 @@ public static class GlacierEnvelope
                     srcHeaderAadDigest,
                     tag);
 
+                if (srcChunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.UpdateTranscriptForAsyncChunkSync(
+                        srcChunkHasher,
+                        srcHeader.AeadAlgorithm,
+                        srcHeader.EnvelopeId,
+                        srcChunkIdx,
+                        flags,
+                        srcFinal,
+                        lenU,
+                        srcNonceBuf,
+                        srcCtBuf.Span,
+                        tag);
+                }
+
                 if (srcFinal)
                 {
-                    int extra = await source.ReadAsync(eofProbe, cancellationToken).ConfigureAwait(false);
-                    if (extra != 0)
-                        throw EnvelopeConstants.CreateAuthException();
+                    if (!srcHasSig)
+                    {
+                        int extra = await source.ReadAsync(eofProbe, cancellationToken).ConfigureAwait(false);
+                        if (extra != 0)
+                            throw EnvelopeConstants.CreateAuthException();
+                    }
+                    else
+                    {
+                        if (srcChunkHasher is not null)
+                        {
+                            EnvelopeTrailerCodec.FinalizeSignatureTranscript(srcChunkHasher, srcHeader.HeaderMac, srcSignatureTranscript);
+                        }
+
+                        EnvelopeVerifierSet? verifiers = srcSigPreVerified ? null : decOpts.ExpectedSigners;
+                        if (!await EnvelopeTrailerCodec.ReadAndVerifyTrailerAsync(source, srcHeader.EnvelopeId, srcSignatureTranscript, verifiers, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw EnvelopeConstants.CreateAuthException();
+                        }
+                    }
                 }
 
                 // Feed verified plaintext slice into destination chunker
@@ -1893,7 +2409,8 @@ public static class GlacierEnvelope
                             dstEnvelopeId,
                             dstHeaderAadDigest,
                             chunkHdr,
-                            tag);
+                            tag,
+                            dstChunkHasher);
 
                         if (!dstHeaderWritten)
                         {
@@ -1923,7 +2440,8 @@ public static class GlacierEnvelope
                         dstEnvelopeId,
                         dstHeaderAadDigest,
                         chunkHdr,
-                        tag);
+                        tag,
+                        dstChunkHasher);
 
                     if (!dstHeaderWritten)
                     {
@@ -1935,6 +2453,18 @@ public static class GlacierEnvelope
                     if (encStageFilled > 0)
                         await destination.WriteAsync(dstCtBuf.Memory.Slice(0, encStageFilled), cancellationToken).ConfigureAwait(false);
                     await destination.WriteAsync(tag, cancellationToken).ConfigureAwait(false);
+
+                    if (encOpts.SigningCredentials is not null && dstChunkHasher is not null)
+                    {
+                        EnvelopeTrailerCodec.FinalizeSignatureTranscript(
+                            dstChunkHasher,
+                            dstHeaderBuf.AsSpan(dstHeaderLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize),
+                            dstSignatureTranscript);
+                        byte[] trailerBuf = new byte[EnvelopeTrailerCodec.GetTrailerByteLength(encOpts.SigningCredentials)];
+                        int writtenTrailer = EnvelopeTrailerCodec.BuildTrailer(encOpts.SigningCredentials, dstEnvelopeId, dstSignatureTranscript, trailerBuf);
+                        await destination.WriteAsync(trailerBuf.AsMemory(0, writtenTrailer), cancellationToken).ConfigureAwait(false);
+                    }
+
                     break;
                 }
 
@@ -1943,7 +2473,12 @@ public static class GlacierEnvelope
         }
         finally
         {
+            srcChunkHasher?.Dispose();
+            dstChunkHasher?.Dispose();
             CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(srcNonceBuf);
+            CryptographicOperations.ZeroMemory(srcSignatureTranscript);
+            CryptographicOperations.ZeroMemory(dstSignatureTranscript);
         }
     }
 
@@ -1956,8 +2491,10 @@ public static class GlacierEnvelope
         private readonly byte[] _envelopeId = new byte[EnvelopeConstants.EnvelopeIdSize];
         private readonly byte[] _headerAadDigest = new byte[32];
         private readonly byte[] _callerAadDigest = new byte[32];
+        private readonly byte[] _dstHeaderMac = new byte[EnvelopeConstants.HeaderMacSize];
         private readonly CommittingAeadCipher _cipher;
         private readonly SecureMemory _stagePlaintext;
+        private readonly Blake3Hasher? _chunkHasher;
         private byte[]? _pendingHeader;
         private int _stageFilled;
         private ulong _chunkIndex;
@@ -1983,6 +2520,12 @@ public static class GlacierEnvelope
             int headerLen = EnvelopeHeaderCodec.ComputeHeaderByteLength(newRecipients);
             byte[] headerBuf = new byte[headerLen];
             EnvelopeHeaderCodec.BuildHeader(newRecipients, opts, _dekMem.ReadOnlySpan, _envelopeId, _callerAadDigest, headerBuf);
+
+            headerBuf.AsSpan(headerLen - EnvelopeConstants.HeaderMacSize, EnvelopeConstants.HeaderMacSize).CopyTo(_dstHeaderMac);
+            if (opts.SigningCredentials is not null)
+            {
+                _chunkHasher = EnvelopeTrailerCodec.CreateChunkTranscriptHasher(_dstHeaderMac);
+            }
 
             Span<byte> immutable34 = stackalloc byte[EnvelopeConstants.ImmutableHeaderParamsSize];
             EnvelopeKeySchedule.ExtractImmutableHeaderParams(headerBuf.AsSpan(0, EnvelopeConstants.FixedHeaderSize), immutable34);
@@ -2029,6 +2572,22 @@ public static class GlacierEnvelope
             {
                 _completed = true;
                 EmitChunk(isFinal: true);
+
+                if (_opts.SigningCredentials is not null && _chunkHasher is not null)
+                {
+                    Span<byte> signatureTranscript = stackalloc byte[32];
+                    try
+                    {
+                        EnvelopeTrailerCodec.FinalizeSignatureTranscript(_chunkHasher, _dstHeaderMac, signatureTranscript);
+                        byte[] trailerBuf = new byte[EnvelopeTrailerCodec.GetTrailerByteLength(_opts.SigningCredentials)];
+                        int writtenTrailer = EnvelopeTrailerCodec.BuildTrailer(_opts.SigningCredentials, _envelopeId, signatureTranscript, trailerBuf);
+                        _destination.Write(trailerBuf.AsSpan(0, writtenTrailer));
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(signatureTranscript);
+                    }
+                }
             }
         }
 
@@ -2053,6 +2612,11 @@ public static class GlacierEnvelope
                 Span<byte> ct = _stageFilled == 0 ? Span<byte>.Empty : ctLease.Span.Slice(0, _stageFilled);
 
                 _cipher.Encrypt(pt, chunkAad, nonce, ct, tag);
+
+                if (_chunkHasher is not null)
+                {
+                    EnvelopeTrailerCodec.AppendChunkToTranscript(_chunkHasher, _chunkIndex, flags, (uint)_stageFilled, nonce, ct, tag);
+                }
 
                 if (_pendingHeader is not null)
                 {
@@ -2087,6 +2651,7 @@ public static class GlacierEnvelope
             if (!_disposed)
             {
                 _disposed = true;
+                _chunkHasher?.Dispose();
                 _cipher.Dispose();
                 _stagePlaintext.Dispose();
                 _payloadKeyMem.Dispose();
