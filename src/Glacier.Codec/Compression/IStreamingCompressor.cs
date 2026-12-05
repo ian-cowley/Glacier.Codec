@@ -3,13 +3,13 @@ namespace Glacier.Codec.Compression;
 using System;
 
 /// <summary>
-/// Stateful, zero-allocation streaming compressor interface.
-/// Provides block-by-block and chunked streaming compression.
+/// Stateful or chunk-framed zero-allocation streaming compressor interface.
+/// Provides block-by-block and chunked compression.
 /// </summary>
 public interface IStreamingCompressor : IDisposable
 {
     /// <summary>
-    /// Resets internal compression state and sliding history window for a new stream.
+    /// Resets internal compression state for a new stream.
     /// </summary>
     void Reset();
 

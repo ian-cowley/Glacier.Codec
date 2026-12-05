@@ -4,6 +4,7 @@ using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Security.Cryptography;
 using Glacier.Codec.Cryptography.AesGcm;
 using Glacier.Codec.Hardware;
 
@@ -46,50 +47,59 @@ internal static class PolyvalKernel
         // RFC 8452 Appendix A:
         // POLYVAL(H, X_1, ..., X_n) = ByteReverse16(GHASH(mulX_GHASH(ByteReverse16(H)), ByteReverse16(X_1), ..., ByteReverse16(X_n)))
         Span<byte> hRev = stackalloc byte[16];
-        ByteReverse16(authKey.Slice(0, 16), hRev);
-
-        ulong hHi = BinaryPrimitives.ReadUInt64BigEndian(hRev.Slice(0, 8));
-        ulong hLo = BinaryPrimitives.ReadUInt64BigEndian(hRev.Slice(8, 8));
-        MulX_Ghash(ref hHi, ref hLo);
-
-        ulong yHi = 0;
-        ulong yLo = 0;
         Span<byte> padded = stackalloc byte[16];
         Span<byte> revBlock = stackalloc byte[16];
-
-        if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+        try
         {
-            Vector128<ulong> h1 = Vector128.Create(hLo, hHi);
+            ByteReverse16(authKey.Slice(0, 16), hRev);
 
-            FeedPaddedBlocksPclmul(aad, ref yHi, ref yLo, h1, padded, revBlock);
-            FeedPaddedBlocksPclmul(plaintext, ref yHi, ref yLo, h1, padded, revBlock);
+            ulong hHi = BinaryPrimitives.ReadUInt64BigEndian(hRev.Slice(0, 8));
+            ulong hLo = BinaryPrimitives.ReadUInt64BigEndian(hRev.Slice(8, 8));
+            MulX_Ghash(ref hHi, ref hLo);
 
-            if (includeLengthBlock)
+            ulong yHi = 0;
+            ulong yLo = 0;
+
+            if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
             {
-                BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(0, 8), (ulong)aad.Length * 8UL);
-                BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(8, 8), (ulong)plaintext.Length * 8UL);
-                ByteReverse16(padded, revBlock);
-                AesGcmKernelPclmul.GhashBlock(ref yHi, ref yLo, revBlock, h1);
+                Vector128<ulong> h1 = Vector128.Create(hLo, hHi);
+
+                FeedPaddedBlocksPclmul(aad, ref yHi, ref yLo, h1, padded, revBlock);
+                FeedPaddedBlocksPclmul(plaintext, ref yHi, ref yLo, h1, padded, revBlock);
+
+                if (includeLengthBlock)
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(0, 8), (ulong)aad.Length * 8UL);
+                    BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(8, 8), (ulong)plaintext.Length * 8UL);
+                    ByteReverse16(padded, revBlock);
+                    AesGcmKernelPclmul.GhashBlock(ref yHi, ref yLo, revBlock, h1);
+                }
             }
+            else
+            {
+                FeedPaddedBlocksScalar(aad, ref yHi, ref yLo, hHi, hLo, padded, revBlock);
+                FeedPaddedBlocksScalar(plaintext, ref yHi, ref yLo, hHi, hLo, padded, revBlock);
+
+                if (includeLengthBlock)
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(0, 8), (ulong)aad.Length * 8UL);
+                    BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(8, 8), (ulong)plaintext.Length * 8UL);
+                    ByteReverse16(padded, revBlock);
+                    AesGcmKernelScalar.GhashBlock(ref yHi, ref yLo, revBlock, hHi, hLo);
+                }
+            }
+
+            // Write GHASH state as big-endian 16 bytes into padded, then ByteReverse16 into destination
+            BinaryPrimitives.WriteUInt64BigEndian(padded.Slice(0, 8), yHi);
+            BinaryPrimitives.WriteUInt64BigEndian(padded.Slice(8, 8), yLo);
+            ByteReverse16(padded, destination);
         }
-        else
+        finally
         {
-            FeedPaddedBlocksScalar(aad, ref yHi, ref yLo, hHi, hLo, padded, revBlock);
-            FeedPaddedBlocksScalar(plaintext, ref yHi, ref yLo, hHi, hLo, padded, revBlock);
-
-            if (includeLengthBlock)
-            {
-                BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(0, 8), (ulong)aad.Length * 8UL);
-                BinaryPrimitives.WriteUInt64LittleEndian(padded.Slice(8, 8), (ulong)plaintext.Length * 8UL);
-                ByteReverse16(padded, revBlock);
-                AesGcmKernelScalar.GhashBlock(ref yHi, ref yLo, revBlock, hHi, hLo);
-            }
+            CryptographicOperations.ZeroMemory(hRev);
+            CryptographicOperations.ZeroMemory(padded);
+            CryptographicOperations.ZeroMemory(revBlock);
         }
-
-        // Write GHASH state as big-endian 16 bytes into padded, then ByteReverse16 into destination
-        BinaryPrimitives.WriteUInt64BigEndian(padded.Slice(0, 8), yHi);
-        BinaryPrimitives.WriteUInt64BigEndian(padded.Slice(8, 8), yLo);
-        ByteReverse16(padded, destination);
     }
 
     private static void FeedPaddedBlocksPclmul(

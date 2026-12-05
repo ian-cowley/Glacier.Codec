@@ -30,13 +30,18 @@ public sealed class MlKem768 : MlKemEngine
 
         Span<byte> d = stackalloc byte[32];
         Span<byte> z = stackalloc byte[32];
-        RandomNumberGenerator.Fill(d);
-        RandomNumberGenerator.Fill(z);
+        try
+        {
+            RandomNumberGenerator.Fill(d);
+            RandomNumberGenerator.Fill(z);
 
-        KeyGenInternal(d, z, publicKey, secretKey);
-
-        CryptographicOperations.ZeroMemory(d);
-        CryptographicOperations.ZeroMemory(z);
+            KeyGenInternal(d, z, publicKey, secretKey);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(d);
+            CryptographicOperations.ZeroMemory(z);
+        }
     }
 
     public override void Encapsulate(ReadOnlySpan<byte> publicKey, Span<byte> ciphertext, Span<byte> sharedSecret)
@@ -48,11 +53,16 @@ public sealed class MlKem768 : MlKemEngine
             throw new ArgumentException("Shared secret buffer too small.", nameof(sharedSecret));
 
         Span<byte> m = stackalloc byte[32];
-        RandomNumberGenerator.Fill(m);
+        try
+        {
+            RandomNumberGenerator.Fill(m);
 
-        EncapsInternal(publicKey, m, ciphertext, sharedSecret);
-
-        CryptographicOperations.ZeroMemory(m);
+            EncapsInternal(publicKey, m, ciphertext, sharedSecret);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(m);
+        }
     }
 
     public override void Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> ciphertext, Span<byte> sharedSecret)
@@ -65,7 +75,7 @@ public sealed class MlKem768 : MlKemEngine
     }
 
     /// <summary>Deterministic key generation for NIST ACVP KAT test vectors.</summary>
-    public void GenerateKeyPairDerand(
+    internal void GenerateKeyPairDerand(
         ReadOnlySpan<byte> d,
         ReadOnlySpan<byte> z,
         Span<byte> publicKey,
@@ -80,7 +90,7 @@ public sealed class MlKem768 : MlKemEngine
     }
 
     /// <summary>Deterministic encapsulation for NIST ACVP KAT test vectors.</summary>
-    public void EncapsulateDerand(
+    internal void EncapsulateDerand(
         ReadOnlySpan<byte> publicKey,
         ReadOnlySpan<byte> m,
         Span<byte> ciphertext,

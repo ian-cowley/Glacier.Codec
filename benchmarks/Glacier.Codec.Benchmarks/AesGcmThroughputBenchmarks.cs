@@ -8,7 +8,7 @@ using Glacier.Codec.Cryptography.AesGcm;
 [BenchmarkCategory("Cryptography", "AesGcm")]
 public class AesGcmThroughputBenchmarks : IDisposable
 {
-    [Params(1024, 65536, 1048576)]
+    [Params(64, 1024, 4096, 65536, 1048576)]
     public int PayloadSize { get; set; }
 
     private byte[] _key = null!;
@@ -37,27 +37,35 @@ public class AesGcmThroughputBenchmarks : IDisposable
         Random.Shared.NextBytes(_aad);
 
         _cipher = new Aes256GcmCipher(_key);
-
-        // Pre-encrypt for decryption benchmark
         _cipher.Encrypt(_plaintext, _aad, _nonce, _ciphertext, _tag);
     }
 
     [Benchmark(Description = "AES-256-GCM Steady-State Encrypt (Pre-Expanded Keys)")]
-    public void Aes256Gcm_Encrypt_SteadyState()
+    public byte Aes256Gcm_Encrypt_SteadyState()
     {
         _cipher.Encrypt(_plaintext, _aad, _nonce, _ciphertext, _tag);
+        return (byte)(_ciphertext[0] ^ _tag[0]);
     }
 
     [Benchmark(Description = "AES-256-GCM Steady-State Decrypt (Pre-Expanded Keys)")]
-    public bool Aes256Gcm_Decrypt_SteadyState()
+    public int Aes256Gcm_Decrypt_SteadyState()
     {
-        return _cipher.Decrypt(_ciphertext, _aad, _nonce, _tag, _decrypted);
+        bool ok = _cipher.Decrypt(_ciphertext, _aad, _nonce, _tag, _decrypted);
+        return ok ? _decrypted[0] : -1;
     }
 
-    [Benchmark(Description = "AES-256-GCM One-Shot Block Encrypt (Includes Key Expansion)")]
-    public void Aes256Gcm_Encrypt_OneShot()
+    [Benchmark(Description = "AES-256-GCM One-Shot Encrypt (Includes Key Expansion)")]
+    public byte Aes256Gcm_Encrypt_OneShot()
     {
         Aes256Gcm.Encrypt(_key, _nonce, _plaintext, _ciphertext, _tag, _aad);
+        return (byte)(_ciphertext[0] ^ _tag[0]);
+    }
+
+    [Benchmark(Description = "AES-256-GCM One-Shot Decrypt (Includes Key Expansion)")]
+    public int Aes256Gcm_Decrypt_OneShot()
+    {
+        bool ok = Aes256Gcm.Decrypt(_key, _nonce, _ciphertext, _tag, _decrypted, _aad);
+        return ok ? _decrypted[0] : -1;
     }
 
     [GlobalCleanup]

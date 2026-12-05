@@ -1,6 +1,5 @@
 namespace Glacier.Codec.Benchmarks;
 
-using System;
 using BenchmarkDotNet.Attributes;
 using Glacier.Codec.Cryptography.EllipticCurve;
 using Glacier.Codec.Cryptography.PostQuantum;
@@ -35,17 +34,37 @@ public class XWingBenchmarks
     }
 
     [Benchmark(Description = "X25519 ScalarMultBase (RFC 7748)")]
-    public void X25519_ScalarMultBase() => X25519.ScalarMultBase(_xSk, _xOut);
+    public byte X25519_ScalarMultBase()
+    {
+        X25519.ScalarMultBase(_xSk, _xOut);
+        return _xOut[0];
+    }
 
     [Benchmark(Description = "X25519 ScalarMult (RFC 7748)")]
-    public void X25519_ScalarMult() => X25519.ScalarMult(_xSk, _xPk, _xOut);
+    public byte X25519_ScalarMult()
+    {
+        X25519.ScalarMult(_xSk, _xPk, _xOut);
+        return _xOut[0];
+    }
 
     [Benchmark(Description = "X-Wing KeyGen (ML-KEM-768 + X25519)")]
-    public void XWing_KeyGen() => XWing.GenerateKeys(_pk, _sk);
+    public byte XWing_KeyGen()
+    {
+        XWing.GenerateKeys(_pk, _sk);
+        return _pk[0];
+    }
 
     [Benchmark(Description = "X-Wing Encapsulate (ML-KEM-768 + X25519)")]
-    public void XWing_Encaps() => XWing.EncapsulateSecret(_pk, _ct, _ss);
+    public byte XWing_Encaps()
+    {
+        XWing.EncapsulateSecret(_pk, _ct, _ss);
+        return _ss[0];
+    }
 
     [Benchmark(Description = "X-Wing Decapsulate (ML-KEM-768 + X25519)")]
-    public void XWing_Decaps() => XWing.DecapsulateSecret(_sk, _ct, _ss);
+    public byte XWing_Decaps()
+    {
+        XWing.DecapsulateSecret(_sk, _ct, _ss);
+        return _ss[0];
+    }
 }

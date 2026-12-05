@@ -78,6 +78,10 @@ public static class CpuCapabilities
     public static bool HasPclmulqdqV256 => Pclmulqdq.V256.IsSupported;
     public static bool HasPclmulqdqV512 => Pclmulqdq.V512.IsSupported && Avx512BW.IsSupported && Vector512.IsHardwareAccelerated;
     public static bool HasVpclmulqdq => Pclmulqdq.V512.IsSupported && Avx512BW.IsSupported && Vector512.IsHardwareAccelerated;
+    /// <summary>
+    /// Indicates CPUID VAES hardware capability with AVX-512F and AES-NI.
+    /// Note: .NET 10 does not expose 256/512-bit VAES intrinsics, so AES kernels execute 128-bit pipelined AES-NI.
+    /// </summary>
     public static bool HasVectorAes => s_hasVectorAes;
     public static bool HasShaNi => s_hasShaNi;
     public static bool HasGfni => Gfni.IsSupported;

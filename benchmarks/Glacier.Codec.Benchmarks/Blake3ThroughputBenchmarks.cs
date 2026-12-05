@@ -8,7 +8,7 @@ using Glacier.Codec.Hashing.Blake3;
 [BenchmarkCategory("Hashing", "Blake3")]
 public class Blake3ThroughputBenchmarks : IDisposable
 {
-    [Params(65536, 1048576, 16777216, 67108864)]
+    [Params(64, 4096, 65536, 262144, 1048576, 16777216, 67108864)]
     public int PayloadSize { get; set; }
 
     private byte[] _input = null!;
@@ -29,24 +29,27 @@ public class Blake3ThroughputBenchmarks : IDisposable
         _streamingHasher = new Blake3Hasher();
     }
 
-    [Benchmark(Description = "BLAKE3 One-Shot Hash (Auto Parallel >= 1MB)")]
-    public void Blake3_Hash_OneShot()
+    [Benchmark(Description = "BLAKE3 One-Shot Hash (Single-Thread <1MB, Parallel >=1MB)")]
+    public byte Blake3_Hash_OneShot()
     {
         Blake3Hasher.Hash(_input, _output);
+        return _output[0];
     }
 
     [Benchmark(Description = "BLAKE3 Keyed MAC")]
-    public void Blake3_Hash_Keyed()
+    public byte Blake3_Hash_Keyed()
     {
         Blake3Hasher.HashKeyed(_input, _key, _output);
+        return _output[0];
     }
 
-    [Benchmark(Description = "BLAKE3 Streaming Append & Finalize")]
-    public void Blake3_Streaming()
+    [Benchmark(Description = "BLAKE3 Streaming Append & Finalize (Single-Threaded SIMD)")]
+    public byte Blake3_Streaming()
     {
         _streamingHasher.Reset();
         _streamingHasher.Append(_input);
         _streamingHasher.Finalize(_output);
+        return _output[0];
     }
 
     [GlobalCleanup]

@@ -6,8 +6,80 @@ using System.Formats.Asn1;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Glacier.Codec.Cryptography.PostQuantum;
 using Xunit;
+
+internal static class OpenSsl35Support
+{
+    private static readonly Lazy<string?> s_skipReason = new(DetectSkipReason);
+
+    public static string? SkipReason => s_skipReason.Value;
+
+    private static string? DetectSkipReason()
+    {
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "openssl",
+                    Arguments = "version",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            if (!proc.Start())
+                return "OpenSSL 3.5+ binary failed to start.";
+
+            string stdout = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return "OpenSSL version check timed out.";
+            }
+
+            if (proc.ExitCode != 0)
+                return $"OpenSSL exited with code {proc.ExitCode}.";
+
+            Match m = Regex.Match(stdout, @"OpenSSL\s+(\d+)\.(\d+)(?:\.\d+)?");
+            if (!m.Success)
+                return $"Unrecognized OpenSSL version string: {stdout.Trim()}";
+
+            int major = int.Parse(m.Groups[1].Value);
+            int minor = int.Parse(m.Groups[2].Value);
+            if (major > 3 || (major == 3 && minor >= 5))
+                return null;
+
+            return $"Requires OpenSSL >= 3.5 (found {major}.{minor}).";
+        }
+        catch (Exception ex)
+        {
+            return $"OpenSSL >= 3.5 not available on PATH ({ex.GetType().Name}).";
+        }
+    }
+}
+
+public sealed class OpenSsl35FactAttribute : FactAttribute
+{
+    public OpenSsl35FactAttribute()
+    {
+        if (OpenSsl35Support.SkipReason is { } reason)
+            Skip = reason;
+    }
+}
+
+public sealed class OpenSsl35TheoryAttribute : TheoryAttribute
+{
+    public OpenSsl35TheoryAttribute()
+    {
+        if (OpenSsl35Support.SkipReason is { } reason)
+            Skip = reason;
+    }
+}
 
 public sealed class PqcSignatureAndInteropTests
 {
@@ -181,7 +253,7 @@ public sealed class PqcSignatureAndInteropTests
         }
     }
 
-    [Theory]
+    [OpenSsl35Theory]
     [InlineData(SignatureAlgorithm.MlDsa65, "ML-DSA-65", "2.16.840.1.101.3.4.3.18")]
     [InlineData(SignatureAlgorithm.MlDsa87, "ML-DSA-87", "2.16.840.1.101.3.4.3.19")]
     [InlineData(SignatureAlgorithm.SlhDsaShake128f, "SLH-DSA-SHAKE-128f", "2.16.840.1.101.3.4.3.27")]
@@ -321,7 +393,11 @@ public sealed class PqcSignatureAndInteropTests
         proc.Start();
         string stdout = proc.StandardOutput.ReadToEnd();
         string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit();
+        if (!proc.WaitForExit(30_000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw new TimeoutException($"OpenSSL timed out after 30s: openssl {arguments}");
+        }
         return (proc.ExitCode, stdout, stderr);
     }
 }

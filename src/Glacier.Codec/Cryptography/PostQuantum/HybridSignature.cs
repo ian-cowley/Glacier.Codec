@@ -5,10 +5,14 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Glacier.Codec.Hashing.Blake3;
+using Glacier.Codec.Memory;
 
 /// <summary>
 /// Composable, zero-reflection hybrid digital signature combiner pairing two independent
 /// <see cref="ISignatureAlgorithm"/> engines with domain-separated BLAKE3 component contexts.
+/// Component algorithm identifiers/names and caller context are domain-bound into each sub-signature;
+/// component public-key binding relies on the underlying components (e.g., FIPS 204 <c>tr = H(pk)</c>
+/// and FIPS 205 <c>PK.seed || PK.root</c>) to preserve v1 secret-key and signature wire compatibility.
 /// Fails closed unless BOTH component signatures verify cleanly.
 /// </summary>
 public sealed class HybridSignature : ISignatureAlgorithm
@@ -187,31 +191,52 @@ public sealed class HybridSignature : ISignatureAlgorithm
 
     private void DeriveComponentContext(ReadOnlySpan<byte> rolePrefix, ReadOnlySpan<byte> callerContext, Span<byte> dest32)
     {
-        Span<byte> lenBuf = stackalloc byte[4];
-        Span<byte> algTag = stackalloc byte[2];
-        algTag[0] = (byte)Primary.Algorithm;
-        algTag[1] = (byte)Secondary.Algorithm;
+        int totalLen = checked(
+            rolePrefix.Length
+            + 2
+            + 16
+            + _primaryAlgNameBytes.Length
+            + _secondaryAlgNameBytes.Length
+            + _domainLabel.Length
+            + callerContext.Length);
 
-        using var hasher = new Blake3Hasher();
-        hasher.Append(rolePrefix);
-        hasher.Append(algTag);
+        SlabLease lease = totalLen > 512 ? UnmanagedSlabPool.Shared.Rent(totalLen) : default;
+        Span<byte> input = totalLen <= 512 ? stackalloc byte[totalLen] : lease.Span.Slice(0, totalLen);
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, _primaryAlgNameBytes.Length);
-        hasher.Append(lenBuf);
-        hasher.Append(_primaryAlgNameBytes);
+        try
+        {
+            int pos = 0;
+            rolePrefix.CopyTo(input.Slice(pos, rolePrefix.Length));
+            pos += rolePrefix.Length;
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, _secondaryAlgNameBytes.Length);
-        hasher.Append(lenBuf);
-        hasher.Append(_secondaryAlgNameBytes);
+            input[pos++] = (byte)Primary.Algorithm;
+            input[pos++] = (byte)Secondary.Algorithm;
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, _domainLabel.Length);
-        hasher.Append(lenBuf);
-        hasher.Append(_domainLabel);
+            BinaryPrimitives.WriteInt32LittleEndian(input.Slice(pos, 4), _primaryAlgNameBytes.Length);
+            pos += 4;
+            _primaryAlgNameBytes.CopyTo(input.Slice(pos, _primaryAlgNameBytes.Length));
+            pos += _primaryAlgNameBytes.Length;
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, callerContext.Length);
-        hasher.Append(lenBuf);
-        hasher.Append(callerContext);
+            BinaryPrimitives.WriteInt32LittleEndian(input.Slice(pos, 4), _secondaryAlgNameBytes.Length);
+            pos += 4;
+            _secondaryAlgNameBytes.CopyTo(input.Slice(pos, _secondaryAlgNameBytes.Length));
+            pos += _secondaryAlgNameBytes.Length;
 
-        hasher.Finalize(dest32);
+            BinaryPrimitives.WriteInt32LittleEndian(input.Slice(pos, 4), _domainLabel.Length);
+            pos += 4;
+            _domainLabel.CopyTo(input.Slice(pos, _domainLabel.Length));
+            pos += _domainLabel.Length;
+
+            BinaryPrimitives.WriteInt32LittleEndian(input.Slice(pos, 4), callerContext.Length);
+            pos += 4;
+            callerContext.CopyTo(input.Slice(pos, callerContext.Length));
+
+            Blake3Hasher.Hash(input, dest32);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(input);
+            lease.Dispose();
+        }
     }
 }

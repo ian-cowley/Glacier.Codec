@@ -29,6 +29,8 @@ public interface IAeadCipher : IDisposable
 
     /// <summary>
     /// Decrypts ciphertext and verifies authentication tag using constant-time comparison.
+    /// Callers must ensure <paramref name="ciphertext"/>, <paramref name="associatedData"/>,
+    /// <paramref name="nonce"/>, and <paramref name="tag"/> are not concurrently mutated during decryption.
     /// </summary>
     /// <returns><c>true</c> if authentication tag is valid and decrypted; otherwise, <c>false</c>.</returns>
     bool Decrypt(

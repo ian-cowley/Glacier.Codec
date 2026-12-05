@@ -83,6 +83,11 @@ public sealed class XWingTests
         byte[] expectedSs = new byte[32];
         KeccakSponge.Sha3_256(combinerIn, expectedSs);
         Assert.Equal(expectedSs, ssEnc);
+
+        // Verified independently against OpenSSL 3.5.7 ML-KEM-768 + cryptography X25519 + SHA3-256
+        Assert.Equal("B5C2AA87ED64BA71BAD2B5F4F57A2B9C8601B2FDBB54BBA03AE83AA49516D29E", Convert.ToHexString(SHA256.HashData(pk)));
+        Assert.Equal("3FD4D360929A3A2358868312622F86BF822C9B52BFF80C3CDC29B4BBF2D8FF6B", Convert.ToHexString(SHA256.HashData(ct)));
+        Assert.Equal("A6313C4B41828A2635D5D8D13E9FECA5EEE8181DC2F6786BA0BF047E7403BAB5", Convert.ToHexString(ssEnc));
     }
 
     [Fact]

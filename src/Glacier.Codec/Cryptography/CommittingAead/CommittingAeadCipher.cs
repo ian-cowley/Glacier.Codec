@@ -13,9 +13,10 @@ using Glacier.Codec.Hashing.Blake3;
 using Glacier.Codec.Memory;
 
 /// <summary>
-/// CMT-4 key-committing AEAD cipher using keyed BLAKE3 per-nonce subkey and commitment derivation.
+/// Key-committing (CMT-1) AEAD cipher using keyed BLAKE3 per-nonce subkey and commitment derivation.
 /// Produces a 48-byte tag (<c>commitment[32] || innerTag[16]</c>) binding the ciphertext to the exact
-/// master key, nonce, algorithm, AAD, and plaintext, preventing multi-key collision attacks.
+/// master key, nonce, and algorithm while delegating AAD and ciphertext integrity to the inner AEAD.
+/// Callers must ensure input spans passed to <see cref="Decrypt"/> are not concurrently mutated.
 /// </summary>
 public sealed class CommittingAeadCipher : IAeadCipher
 {
@@ -56,12 +57,19 @@ public sealed class CommittingAeadCipher : IAeadCipher
         Span<byte> tag)
     {
         ThrowIfDisposed();
-        ValidateBuffers(nonce, ciphertext.Length, plaintext.Length, tag.Length);
+        ValidateBuffers(nonce, ciphertext.Length, plaintext.Length, tag.Length, exactTagLength: false);
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
 
         Span<byte> derived = stackalloc byte[64];
         try
         {
-            DeriveSubkeyAndCommitment(_masterKey!.ReadOnlySpan, _algorithm, nonce, derived);
+            SecureMemory? masterKey = Volatile.Read(ref _masterKey);
+            ObjectDisposedException.ThrowIf(masterKey is null, this);
+
+            using (SecureMemoryLease keyLease = masterKey.AcquireLease())
+            {
+                DeriveSubkeyAndCommitment(keyLease.ReadOnlySpan, _algorithm, nonce, derived);
+            }
             ReadOnlySpan<byte> subKey = derived.Slice(0, 32);
             ReadOnlySpan<byte> commitment = derived.Slice(32, 32);
 
@@ -69,7 +77,7 @@ public sealed class CommittingAeadCipher : IAeadCipher
             switch (_algorithm)
             {
                 case CommittingAeadAlgorithm.Aes256Gcm:
-                    EncryptAes256GcmZeroAlloc(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
+                    Aes256GcmCipher.EncryptBlock(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
                     break;
                 case CommittingAeadAlgorithm.XChaCha20Poly1305:
                     XChaCha20Poly1305.Encrypt(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
@@ -96,12 +104,19 @@ public sealed class CommittingAeadCipher : IAeadCipher
         Span<byte> plaintext)
     {
         ThrowIfDisposed();
-        ValidateBuffers(nonce, plaintext.Length, ciphertext.Length, tag.Length);
+        ValidateBuffers(nonce, plaintext.Length, ciphertext.Length, tag.Length, exactTagLength: true);
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
 
         Span<byte> derived = stackalloc byte[64];
         try
         {
-            DeriveSubkeyAndCommitment(_masterKey!.ReadOnlySpan, _algorithm, nonce, derived);
+            SecureMemory? masterKey = Volatile.Read(ref _masterKey);
+            ObjectDisposedException.ThrowIf(masterKey is null, this);
+
+            using (SecureMemoryLease keyLease = masterKey.AcquireLease())
+            {
+                DeriveSubkeyAndCommitment(keyLease.ReadOnlySpan, _algorithm, nonce, derived);
+            }
             ReadOnlySpan<byte> subKey = derived.Slice(0, 32);
             ReadOnlySpan<byte> expectedCommitment = derived.Slice(32, 32);
 
@@ -115,7 +130,7 @@ public sealed class CommittingAeadCipher : IAeadCipher
             ReadOnlySpan<byte> innerTag = tag.Slice(CommitmentSize, InnerTagSize);
             return _algorithm switch
             {
-                CommittingAeadAlgorithm.Aes256Gcm => DecryptAes256GcmZeroAlloc(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
+                CommittingAeadAlgorithm.Aes256Gcm => Aes256GcmCipher.DecryptBlock(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
                 CommittingAeadAlgorithm.XChaCha20Poly1305 => XChaCha20Poly1305.Decrypt(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
                 CommittingAeadAlgorithm.Aes256GcmSiv => Aes256GcmSiv.Decrypt(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
                 _ => false
@@ -127,63 +142,101 @@ public sealed class CommittingAeadCipher : IAeadCipher
         }
     }
 
-    private static void EncryptAes256GcmZeroAlloc(
+    public static void EncryptBlock(
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> nonce,
         ReadOnlySpan<byte> plaintext,
         Span<byte> ciphertext,
         Span<byte> tag,
-        ReadOnlySpan<byte> associatedData)
+        ReadOnlySpan<byte> associatedData = default,
+        CommittingAeadAlgorithm algorithm = CommittingAeadAlgorithm.Aes256GcmSiv)
     {
-        Span<byte> expandedKeys = stackalloc byte[Aes256GcmCipher.ExpandedKeyBytes];
-        Span<byte> hTable = stackalloc byte[Aes256GcmCipher.HTableBytes];
+        if (key.Length != KeySize)
+            throw new ArgumentException($"Master key must be exactly {KeySize} bytes (received {key.Length}).", nameof(key));
+        if (!Enum.IsDefined(algorithm))
+            throw new ArgumentOutOfRangeException(nameof(algorithm));
+        int expectedNonceSize = algorithm == CommittingAeadAlgorithm.XChaCha20Poly1305 ? 24 : 12;
+        if (nonce.Length != expectedNonceSize)
+            throw new ArgumentException($"Nonce must be exactly {expectedNonceSize} bytes (received {nonce.Length}).", nameof(nonce));
+        if (tag.Length < TagSize)
+            throw new ArgumentException($"Tag must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (ciphertext.Length < plaintext.Length)
+            throw new ArgumentException($"Destination buffer too small ({ciphertext.Length} bytes) for source ({plaintext.Length} bytes).", nameof(ciphertext));
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
+
+        Span<byte> derived = stackalloc byte[64];
         try
         {
-            AesGcmKernel.ExpandKey(key, expandedKeys);
-            AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
-
-            if (plaintext.Length >= 256 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            DeriveSubkeyAndCommitment(key, algorithm, nonce, derived);
+            ReadOnlySpan<byte> subKey = derived.Slice(0, 32);
+            ReadOnlySpan<byte> commitment = derived.Slice(32, 32);
+            Span<byte> innerTag = tag.Slice(CommitmentSize, InnerTagSize);
+            switch (algorithm)
             {
-                AesGcmParallelEngine.EncryptParallel(expandedKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
+                case CommittingAeadAlgorithm.Aes256Gcm:
+                    Aes256GcmCipher.EncryptBlock(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
+                    break;
+                case CommittingAeadAlgorithm.XChaCha20Poly1305:
+                    XChaCha20Poly1305.Encrypt(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
+                    break;
+                case CommittingAeadAlgorithm.Aes256GcmSiv:
+                    Aes256GcmSiv.Encrypt(subKey, nonce, plaintext, ciphertext, innerTag, associatedData);
+                    break;
             }
-            else
-            {
-                AesGcmKernel.Encrypt(expandedKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
-            }
+            commitment.CopyTo(tag.Slice(0, CommitmentSize));
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(expandedKeys);
-            CryptographicOperations.ZeroMemory(hTable);
+            CryptographicOperations.ZeroMemory(derived);
         }
     }
 
-    private static bool DecryptAes256GcmZeroAlloc(
+    public static bool DecryptBlock(
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> nonce,
         ReadOnlySpan<byte> ciphertext,
         ReadOnlySpan<byte> tag,
         Span<byte> plaintext,
-        ReadOnlySpan<byte> associatedData)
+        ReadOnlySpan<byte> associatedData = default,
+        CommittingAeadAlgorithm algorithm = CommittingAeadAlgorithm.Aes256GcmSiv)
     {
-        Span<byte> expandedKeys = stackalloc byte[Aes256GcmCipher.ExpandedKeyBytes];
-        Span<byte> hTable = stackalloc byte[Aes256GcmCipher.HTableBytes];
+        if (key.Length != KeySize)
+            throw new ArgumentException($"Master key must be exactly {KeySize} bytes (received {key.Length}).", nameof(key));
+        if (!Enum.IsDefined(algorithm))
+            throw new ArgumentOutOfRangeException(nameof(algorithm));
+        int expectedNonceSize = algorithm == CommittingAeadAlgorithm.XChaCha20Poly1305 ? 24 : 12;
+        if (nonce.Length != expectedNonceSize)
+            throw new ArgumentException($"Nonce must be exactly {expectedNonceSize} bytes (received {nonce.Length}).", nameof(nonce));
+        if (tag.Length != TagSize)
+            throw new ArgumentException($"Tag must be exactly {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (plaintext.Length < ciphertext.Length)
+            throw new ArgumentException($"Destination buffer too small ({plaintext.Length} bytes) for source ({ciphertext.Length} bytes).", nameof(plaintext));
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
+
+        Span<byte> derived = stackalloc byte[64];
         try
         {
-            AesGcmKernel.ExpandKey(key, expandedKeys);
-            AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
-
-            if (ciphertext.Length >= 256 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            DeriveSubkeyAndCommitment(key, algorithm, nonce, derived);
+            ReadOnlySpan<byte> subKey = derived.Slice(0, 32);
+            ReadOnlySpan<byte> expectedCommitment = derived.Slice(32, 32);
+            if (!CryptographicOperations.FixedTimeEquals(tag.Slice(0, CommitmentSize), expectedCommitment))
             {
-                return AesGcmParallelEngine.DecryptParallel(expandedKeys, hTable, nonce, ciphertext, tag, plaintext, associatedData);
+                CryptographicOperations.ZeroMemory(plaintext.Slice(0, ciphertext.Length));
+                return false;
             }
 
-            return AesGcmKernel.Decrypt(expandedKeys, hTable, nonce, ciphertext, tag, plaintext, associatedData);
+            ReadOnlySpan<byte> innerTag = tag.Slice(CommitmentSize, InnerTagSize);
+            return algorithm switch
+            {
+                CommittingAeadAlgorithm.Aes256Gcm => Aes256GcmCipher.DecryptBlock(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
+                CommittingAeadAlgorithm.XChaCha20Poly1305 => XChaCha20Poly1305.Decrypt(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
+                CommittingAeadAlgorithm.Aes256GcmSiv => Aes256GcmSiv.Decrypt(subKey, nonce, ciphertext, innerTag, plaintext, associatedData),
+                _ => false
+            };
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(expandedKeys);
-            CryptographicOperations.ZeroMemory(hTable);
+            CryptographicOperations.ZeroMemory(derived);
         }
     }
 
@@ -201,12 +254,12 @@ public sealed class CommittingAeadCipher : IAeadCipher
         Blake3Hasher.HashKeyed(context, masterKey, derived64);
     }
 
-    private void ValidateBuffers(ReadOnlySpan<byte> nonce, int destLen, int srcLen, int tagLen)
+    private void ValidateBuffers(ReadOnlySpan<byte> nonce, int destLen, int srcLen, int tagLen, bool exactTagLength)
     {
         if (nonce.Length != NonceSizeInBytes)
             throw new ArgumentException($"Nonce must be exactly {NonceSizeInBytes} bytes (received {nonce.Length}).", nameof(nonce));
-        if (tagLen < TagSize)
-            throw new ArgumentException($"Tag must be at least {TagSize} bytes (received {tagLen}).");
+        if (exactTagLength ? tagLen != TagSize : tagLen < TagSize)
+            throw new ArgumentException(exactTagLength ? $"Tag must be exactly {TagSize} bytes (received {tagLen})." : $"Tag must be at least {TagSize} bytes (received {tagLen}).");
         if (destLen < srcLen)
             throw new ArgumentException($"Destination buffer too small ({destLen} bytes) for source ({srcLen} bytes).");
     }
@@ -215,8 +268,7 @@ public sealed class CommittingAeadCipher : IAeadCipher
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _masterKey?.Dispose();
-            _masterKey = null;
+            Interlocked.Exchange(ref _masterKey, null)?.Dispose();
             GC.SuppressFinalize(this);
         }
     }

@@ -4,6 +4,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Security.Cryptography;
 
 /// <summary>
 /// AVX2 256-bit SIMD implementation of Argon2id block compression function G (RFC 9106).
@@ -75,16 +76,9 @@ internal static class Argon2idKernelAvx2
         vd = Avx2.Permute4x64(vd, Perm1230);
     }
 
-    /// <summary>
-    /// AVX2 accelerated block compression: dest = G(x, y).
-    /// </summary>
-    public static unsafe void MixBlock(ulong* dest, ulong* x, ulong* y)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void MixCoreAvx2(Vector256<ulong>* rVec, Vector256<ulong>* xVec, Vector256<ulong>* yVec)
     {
-        ulong* r = stackalloc ulong[128];
-        Vector256<ulong>* rVec = (Vector256<ulong>*)r;
-        Vector256<ulong>* xVec = (Vector256<ulong>*)x;
-        Vector256<ulong>* yVec = (Vector256<ulong>*)y;
-
         // 1. R = X ^ Y (32 vectors of 256 bits = 1024 bytes)
         for (int i = 0; i < 32; i++)
         {
@@ -102,39 +96,65 @@ internal static class Argon2idKernelAvx2
                 ref rVec[baseIdx + 3]);
         }
 
-        // 3. Column-wise passes: 8 columns of 16 ulongs
-        // In row format: register R_{8*k + j} is located at row k, col j
-        // We unpack column pairs or transpose to run column P rounds:
-        // For column pairs (c, c+1) where c in {0, 2, 4, 6}:
-        for (int col = 0; col < 8; col++)
+        // 3. Column-wise passes: 4 column pairs processed two columns at a time in AVX2
+        for (int c = 0; c < 4; c++)
         {
-            int c0 = 16 * 0 + 2 * col;
-            int c1 = 16 * 1 + 2 * col;
-            int c2 = 16 * 2 + 2 * col;
-            int c3 = 16 * 3 + 2 * col;
-            int c4 = 16 * 4 + 2 * col;
-            int c5 = 16 * 5 + 2 * col;
-            int c6 = 16 * 6 + 2 * col;
-            int c7 = 16 * 7 + 2 * col;
+            Vector256<ulong> a0 = rVec[0 * 4 + c], a1 = rVec[1 * 4 + c];
+            Vector256<ulong> a2 = rVec[2 * 4 + c], a3 = rVec[3 * 4 + c];
+            Vector256<ulong> a4 = rVec[4 * 4 + c], a5 = rVec[5 * 4 + c];
+            Vector256<ulong> a6 = rVec[6 * 4 + c], a7 = rVec[7 * 4 + c];
 
-            Argon2idKernelScalar.P(
-                ref r[c0], ref r[c0 + 1], ref r[c1], ref r[c1 + 1],
-                ref r[c2], ref r[c2 + 1], ref r[c3], ref r[c3 + 1],
-                ref r[c4], ref r[c4 + 1], ref r[c5], ref r[c5 + 1],
-                ref r[c6], ref r[c6 + 1], ref r[c7], ref r[c7 + 1]);
+            Vector256<ulong> e01 = Avx2.Permute2x128(a0.AsByte(), a1.AsByte(), 0x20).AsUInt64();
+            Vector256<ulong> e23 = Avx2.Permute2x128(a2.AsByte(), a3.AsByte(), 0x20).AsUInt64();
+            Vector256<ulong> e45 = Avx2.Permute2x128(a4.AsByte(), a5.AsByte(), 0x20).AsUInt64();
+            Vector256<ulong> e67 = Avx2.Permute2x128(a6.AsByte(), a7.AsByte(), 0x20).AsUInt64();
+
+            Vector256<ulong> o01 = Avx2.Permute2x128(a0.AsByte(), a1.AsByte(), 0x31).AsUInt64();
+            Vector256<ulong> o23 = Avx2.Permute2x128(a2.AsByte(), a3.AsByte(), 0x31).AsUInt64();
+            Vector256<ulong> o45 = Avx2.Permute2x128(a4.AsByte(), a5.AsByte(), 0x31).AsUInt64();
+            Vector256<ulong> o67 = Avx2.Permute2x128(a6.AsByte(), a7.AsByte(), 0x31).AsUInt64();
+
+            P_Avx2(ref e01, ref e23, ref e45, ref e67);
+            P_Avx2(ref o01, ref o23, ref o45, ref o67);
+
+            rVec[0 * 4 + c] = Avx2.Permute2x128(e01.AsByte(), o01.AsByte(), 0x20).AsUInt64();
+            rVec[1 * 4 + c] = Avx2.Permute2x128(e01.AsByte(), o01.AsByte(), 0x31).AsUInt64();
+            rVec[2 * 4 + c] = Avx2.Permute2x128(e23.AsByte(), o23.AsByte(), 0x20).AsUInt64();
+            rVec[3 * 4 + c] = Avx2.Permute2x128(e23.AsByte(), o23.AsByte(), 0x31).AsUInt64();
+            rVec[4 * 4 + c] = Avx2.Permute2x128(e45.AsByte(), o45.AsByte(), 0x20).AsUInt64();
+            rVec[5 * 4 + c] = Avx2.Permute2x128(e45.AsByte(), o45.AsByte(), 0x31).AsUInt64();
+            rVec[6 * 4 + c] = Avx2.Permute2x128(e67.AsByte(), o67.AsByte(), 0x20).AsUInt64();
+            rVec[7 * 4 + c] = Avx2.Permute2x128(e67.AsByte(), o67.AsByte(), 0x31).AsUInt64();
         }
+    }
 
-        // 4. Output: dest = Z ^ R
+    /// <summary>
+    /// AVX2 accelerated block compression: dest = G(x, y).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static unsafe void MixBlock(ulong* dest, ulong* x, ulong* y)
+    {
+        ulong* r = stackalloc ulong[128];
+        Vector256<ulong>* rVec = (Vector256<ulong>*)r;
+        Vector256<ulong>* xVec = (Vector256<ulong>*)x;
+        Vector256<ulong>* yVec = (Vector256<ulong>*)y;
+
+        MixCoreAvx2(rVec, xVec, yVec);
+
+        // Output: dest = Z ^ R
         Vector256<ulong>* destVec = (Vector256<ulong>*)dest;
         for (int i = 0; i < 32; i++)
         {
             destVec[i] = rVec[i] ^ (xVec[i] ^ yVec[i]);
         }
+
+        CryptographicOperations.ZeroMemory(new Span<byte>(r, 1024));
     }
 
     /// <summary>
     /// AVX2 accelerated block compression with accumulation: dest ^= G(x, y).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void MixBlockXor(ulong* dest, ulong* x, ulong* y)
     {
         ulong* r = stackalloc ulong[128];
@@ -142,43 +162,14 @@ internal static class Argon2idKernelAvx2
         Vector256<ulong>* xVec = (Vector256<ulong>*)x;
         Vector256<ulong>* yVec = (Vector256<ulong>*)y;
 
-        for (int i = 0; i < 32; i++)
-        {
-            rVec[i] = xVec[i] ^ yVec[i];
-        }
-
-        for (int row = 0; row < 8; row++)
-        {
-            int baseIdx = row * 4;
-            P_Avx2(
-                ref rVec[baseIdx + 0],
-                ref rVec[baseIdx + 1],
-                ref rVec[baseIdx + 2],
-                ref rVec[baseIdx + 3]);
-        }
-
-        for (int col = 0; col < 8; col++)
-        {
-            int c0 = 16 * 0 + 2 * col;
-            int c1 = 16 * 1 + 2 * col;
-            int c2 = 16 * 2 + 2 * col;
-            int c3 = 16 * 3 + 2 * col;
-            int c4 = 16 * 4 + 2 * col;
-            int c5 = 16 * 5 + 2 * col;
-            int c6 = 16 * 6 + 2 * col;
-            int c7 = 16 * 7 + 2 * col;
-
-            Argon2idKernelScalar.P(
-                ref r[c0], ref r[c0 + 1], ref r[c1], ref r[c1 + 1],
-                ref r[c2], ref r[c2 + 1], ref r[c3], ref r[c3 + 1],
-                ref r[c4], ref r[c4 + 1], ref r[c5], ref r[c5 + 1],
-                ref r[c6], ref r[c6 + 1], ref r[c7], ref r[c7 + 1]);
-        }
+        MixCoreAvx2(rVec, xVec, yVec);
 
         Vector256<ulong>* destVec = (Vector256<ulong>*)dest;
         for (int i = 0; i < 32; i++)
         {
             destVec[i] ^= rVec[i] ^ (xVec[i] ^ yVec[i]);
         }
+
+        CryptographicOperations.ZeroMemory(new Span<byte>(r, 1024));
     }
 }

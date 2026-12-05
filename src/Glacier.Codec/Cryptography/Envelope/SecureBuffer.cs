@@ -2,18 +2,20 @@ namespace Glacier.Codec.Cryptography.Envelope;
 
 using System;
 using System.Buffers;
+using System.Threading;
 using Glacier.Codec.Memory;
 
 /// <summary>
 /// Zero-managed-heap-retention unmanaged <see cref="MemoryManager{T}"/> backed by <see cref="SecureMemory"/>
 /// for asynchronous streaming operations where <see cref="SlabLease"/> (<c>ref struct</c>) cannot cross <c>await</c>.
-/// Safely handles 0-byte lengths without invoking <see cref="SecureMemory"/> with length 0.
+/// Safely handles 0-byte lengths without invoking <see cref="SecureMemory"/> with length 0 and pins ref-counted
+/// leases across async cancellation.
 /// </summary>
 internal sealed unsafe class SecureBuffer : MemoryManager<byte>
 {
-    private SecureMemory? _secure;
+    private readonly SecureMemory? _secure;
     private readonly int _length;
-    private bool _disposed;
+    private int _disposed;
 
     public SecureBuffer(int byteLength)
     {
@@ -28,7 +30,7 @@ internal sealed unsafe class SecureBuffer : MemoryManager<byte>
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _secure is null ? Span<byte>.Empty : _secure.Span;
         }
     }
@@ -37,7 +39,7 @@ internal sealed unsafe class SecureBuffer : MemoryManager<byte>
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _secure is null ? Memory<byte>.Empty : CreateMemory(_length);
         }
     }
@@ -46,7 +48,7 @@ internal sealed unsafe class SecureBuffer : MemoryManager<byte>
 
     public override MemoryHandle Pin(int elementIndex = 0)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if ((uint)elementIndex > (uint)_length)
         {
             throw new ArgumentOutOfRangeException(nameof(elementIndex));
@@ -57,21 +59,28 @@ internal sealed unsafe class SecureBuffer : MemoryManager<byte>
             return default;
         }
 
-        return new MemoryHandle((byte*)_secure.Pointer + elementIndex);
+        _secure.AcquirePin();
+        try
+        {
+            return new MemoryHandle((byte*)_secure.Pointer + elementIndex, default, this);
+        }
+        catch
+        {
+            _secure.ReleasePin();
+            throw;
+        }
     }
 
     public override void Unpin()
     {
-        // Unmanaged NativeMemory is already fixed in address space.
+        _secure?.ReleasePin();
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _disposed = true;
             _secure?.Dispose();
-            _secure = null;
         }
     }
 }

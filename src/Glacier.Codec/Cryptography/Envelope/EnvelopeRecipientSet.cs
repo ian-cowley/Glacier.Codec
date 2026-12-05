@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using Glacier.Codec.Cryptography.PostQuantum;
 using Glacier.Codec.Memory;
 
@@ -39,22 +40,35 @@ public sealed class EnvelopeRecipientSet : IDisposable
         }
     }
 
+    private readonly Lock _sync = new();
     private readonly List<KemTarget> _kems = new();
     private readonly List<PassphraseTarget> _passphrases = new();
     private bool _disposed;
 
     /// <summary>Total number of configured recipients.</summary>
-    public int Count => _kems.Count + _passphrases.Count;
+    public int Count
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _kems.Count + _passphrases.Count;
+            }
+        }
+    }
 
-    internal IReadOnlyList<KemTarget> Kems => _kems;
-    internal IReadOnlyList<PassphraseTarget> Passphrases => _passphrases;
+    internal (KemTarget[] Kems, PassphraseTarget[] Passphrases) Snapshot()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_kems.ToArray(), _passphrases.ToArray());
+        }
+    }
 
     /// <summary>Adds a PQC/hybrid KEM recipient public key.</summary>
     public EnvelopeRecipientSet AddKem(KemAlgorithm algorithm, ReadOnlySpan<byte> publicKey)
     {
-        ThrowIfDisposed();
-        EnsureCapacityForOneMore(addingPassphrase: false);
-
         if (!KemFactory.TryCreate(algorithm, out IKeyEncapsulationMechanism? kem))
         {
             throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom KEM algorithm: {algorithm}.");
@@ -65,7 +79,13 @@ public sealed class EnvelopeRecipientSet : IDisposable
             throw new ArgumentException($"Public key for {kem.AlgorithmName} must be exactly {kem.PublicKeySizeInBytes} bytes (received {publicKey.Length}).", nameof(publicKey));
         }
 
-        _kems.Add(new KemTarget(algorithm, kem, publicKey.ToArray()));
+        byte[] pkCopy = publicKey.ToArray();
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureCapacityForOneMoreUnsafe(addingPassphrase: false);
+            _kems.Add(new KemTarget(algorithm, kem, pkCopy));
+        }
         return this;
     }
 
@@ -80,15 +100,20 @@ public sealed class EnvelopeRecipientSet : IDisposable
         ReadOnlySpan<char> passphrase,
         EnvelopeArgon2idParameters? parameters = null)
     {
-        ThrowIfDisposed();
-        EnsureCapacityForOneMore(addingPassphrase: true);
+        if (passphrase.IsEmpty)
+            throw new ArgumentException("Passphrase must not be empty.", nameof(passphrase));
 
         EnvelopeArgon2idParameters p = parameters ?? EnvelopeArgon2idParameters.Default;
         SecureMemory? secret = EncodeCharsToSecureMemory(passphrase);
         try
         {
-            _passphrases.Add(new PassphraseTarget(secret, p));
-            secret = null;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                EnsureCapacityForOneMoreUnsafe(addingPassphrase: true);
+                _passphrases.Add(new PassphraseTarget(secret, p));
+                secret = null;
+            }
             return this;
         }
         finally
@@ -102,15 +127,20 @@ public sealed class EnvelopeRecipientSet : IDisposable
         ReadOnlySpan<byte> passphraseUtf8,
         EnvelopeArgon2idParameters? parameters = null)
     {
-        ThrowIfDisposed();
-        EnsureCapacityForOneMore(addingPassphrase: true);
+        if (passphraseUtf8.IsEmpty)
+            throw new ArgumentException("Passphrase must not be empty.", nameof(passphraseUtf8));
 
         EnvelopeArgon2idParameters p = parameters ?? EnvelopeArgon2idParameters.Default;
-        SecureMemory? secret = passphraseUtf8.IsEmpty ? null : new SecureMemory(passphraseUtf8);
+        SecureMemory? secret = new SecureMemory(passphraseUtf8);
         try
         {
-            _passphrases.Add(new PassphraseTarget(secret, p));
-            secret = null;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                EnsureCapacityForOneMoreUnsafe(addingPassphrase: true);
+                _passphrases.Add(new PassphraseTarget(secret, p));
+                secret = null;
+            }
             return this;
         }
         finally
@@ -119,9 +149,9 @@ public sealed class EnvelopeRecipientSet : IDisposable
         }
     }
 
-    private void EnsureCapacityForOneMore(bool addingPassphrase)
+    private void EnsureCapacityForOneMoreUnsafe(bool addingPassphrase)
     {
-        if (Count >= EnvelopeConstants.MaxRecipientCount)
+        if (_kems.Count + _passphrases.Count >= EnvelopeConstants.MaxRecipientCount)
         {
             throw new InvalidOperationException($"Cannot exceed {EnvelopeConstants.MaxRecipientCount} recipients per envelope.");
         }
@@ -132,17 +162,17 @@ public sealed class EnvelopeRecipientSet : IDisposable
         }
     }
 
-    internal static SecureMemory? EncodeCharsToSecureMemory(ReadOnlySpan<char> chars)
+    internal static SecureMemory EncodeCharsToSecureMemory(ReadOnlySpan<char> chars)
     {
         if (chars.IsEmpty)
         {
-            return null;
+            throw new ArgumentException("Passphrase must not be empty.", nameof(chars));
         }
 
         int byteCount = Encoding.UTF8.GetByteCount(chars);
         if (byteCount == 0)
         {
-            return null;
+            throw new ArgumentException("Passphrase must not be empty.", nameof(chars));
         }
 
         var mem = new SecureMemory(byteCount);
@@ -163,21 +193,22 @@ public sealed class EnvelopeRecipientSet : IDisposable
         }
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
-
     /// <summary>Scrubs all held passphrase secrets from unmanaged memory.</summary>
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_sync)
         {
-            _disposed = true;
-            foreach (PassphraseTarget target in _passphrases)
+            if (!_disposed)
             {
-                target.Utf8Secret?.Dispose();
-            }
+                _disposed = true;
+                foreach (PassphraseTarget target in _passphrases)
+                {
+                    target.Utf8Secret?.Dispose();
+                }
 
-            _passphrases.Clear();
-            _kems.Clear();
+                _passphrases.Clear();
+                _kems.Clear();
+            }
         }
     }
 }
@@ -214,15 +245,31 @@ public sealed class EnvelopeCredentialSet : IDisposable
         }
     }
 
+    private readonly Lock _sync = new();
     private readonly List<KemCredential> _kems = new();
     private readonly List<PassphraseCredential> _passphrases = new();
     private bool _disposed;
 
     /// <summary>Total number of credentials stored.</summary>
-    public int Count => _kems.Count + _passphrases.Count;
+    public int Count
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _kems.Count + _passphrases.Count;
+            }
+        }
+    }
 
-    internal IReadOnlyList<KemCredential> Kems => _kems;
-    internal IReadOnlyList<PassphraseCredential> Passphrases => _passphrases;
+    internal (KemCredential[] Kems, PassphraseCredential[] Passphrases) Snapshot()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_kems.ToArray(), _passphrases.ToArray());
+        }
+    }
 
     /// <summary>Copies a <see cref="KemKeyPair"/> into <see cref="EnvelopeCredentialSet"/>-owned secure memory.</summary>
     public EnvelopeCredentialSet AddKem(in KemKeyPair keyPair)
@@ -231,8 +278,6 @@ public sealed class EnvelopeCredentialSet : IDisposable
     /// <summary>Copies a KEM public/secret key pair into <see cref="EnvelopeCredentialSet"/>-owned secure memory.</summary>
     public EnvelopeCredentialSet AddKem(KemAlgorithm algorithm, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> secretKey)
     {
-        ThrowIfDisposed();
-
         if (!KemFactory.TryCreate(algorithm, out IKeyEncapsulationMechanism? kem))
         {
             throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom KEM algorithm: {algorithm}.");
@@ -248,11 +293,16 @@ public sealed class EnvelopeCredentialSet : IDisposable
             throw new ArgumentException($"Secret key for {kem.AlgorithmName} must be exactly {kem.SecretKeySizeInBytes} bytes (received {secretKey.Length}).", nameof(secretKey));
         }
 
+        byte[] pkCopy = publicKey.ToArray();
         var skCopy = new SecureMemory(secretKey);
         try
         {
-            _kems.Add(new KemCredential(algorithm, kem, publicKey.ToArray(), skCopy));
-            skCopy = null;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _kems.Add(new KemCredential(algorithm, kem, pkCopy, skCopy));
+                skCopy = null;
+            }
             return this;
         }
         finally
@@ -264,12 +314,17 @@ public sealed class EnvelopeCredentialSet : IDisposable
     /// <summary>Adds an Argon2id passphrase credential without retaining any <see cref="string"/> secret.</summary>
     public EnvelopeCredentialSet AddPassphrase(ReadOnlySpan<char> passphrase)
     {
-        ThrowIfDisposed();
+        if (passphrase.IsEmpty)
+            throw new ArgumentException("Passphrase must not be empty.", nameof(passphrase));
         SecureMemory? mem = EnvelopeRecipientSet.EncodeCharsToSecureMemory(passphrase);
         try
         {
-            _passphrases.Add(new PassphraseCredential(mem));
-            mem = null;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _passphrases.Add(new PassphraseCredential(mem));
+                mem = null;
+            }
             return this;
         }
         finally
@@ -281,12 +336,17 @@ public sealed class EnvelopeCredentialSet : IDisposable
     /// <summary>Adds a raw byte passphrase credential.</summary>
     public EnvelopeCredentialSet AddPassphrase(ReadOnlySpan<byte> passphraseUtf8)
     {
-        ThrowIfDisposed();
-        SecureMemory? mem = passphraseUtf8.IsEmpty ? null : new SecureMemory(passphraseUtf8);
+        if (passphraseUtf8.IsEmpty)
+            throw new ArgumentException("Passphrase must not be empty.", nameof(passphraseUtf8));
+        SecureMemory? mem = new SecureMemory(passphraseUtf8);
         try
         {
-            _passphrases.Add(new PassphraseCredential(mem));
-            mem = null;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _passphrases.Add(new PassphraseCredential(mem));
+                mem = null;
+            }
             return this;
         }
         finally
@@ -295,26 +355,27 @@ public sealed class EnvelopeCredentialSet : IDisposable
         }
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
-
     /// <summary>Zeroizes and frees all owned secret keys and passphrases.</summary>
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_sync)
         {
-            _disposed = true;
-            foreach (KemCredential kem in _kems)
+            if (!_disposed)
             {
-                kem.SecretKey.Dispose();
-            }
+                _disposed = true;
+                foreach (KemCredential kem in _kems)
+                {
+                    kem.SecretKey.Dispose();
+                }
 
-            foreach (PassphraseCredential pass in _passphrases)
-            {
-                pass.Utf8Secret?.Dispose();
-            }
+                foreach (PassphraseCredential pass in _passphrases)
+                {
+                    pass.Utf8Secret?.Dispose();
+                }
 
-            _kems.Clear();
-            _passphrases.Clear();
+                _kems.Clear();
+                _passphrases.Clear();
+            }
         }
     }
 }

@@ -3,11 +3,13 @@ namespace Glacier.Codec.Cryptography.PostQuantum;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
+using Glacier.Codec.Hardware;
 using Glacier.Codec.Memory;
 
 /// <summary>
-/// Common engine base class and factory for code-based NIST-selected HQC KEMs
+/// Common engine base class and factory for code-based HQC Round-4 (2024-02-23 / PQClean) KEMs
 /// (Hamming Quasi-Cyclic: HQC-128, HQC-192, and HQC-256).
 /// Uses constant-time Reed-Muller / Reed-Solomon decoding, PCLMULQDQ / Karatsuba F_2[X]/(X^n - 1) arithmetic,
 /// Fujisaki-Okamoto implicit rejection, and <see cref="UnmanagedSlabPool"/> scratch for zero steady-state GC allocation.
@@ -173,8 +175,11 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
 
         try
         {
-            Load8Arr(u, ciphertext.Slice(0, p.VecNSizeBytes));
-            Load8Arr(v, ciphertext.Slice(p.VecNSizeBytes, p.VecN1N2SizeBytes));
+            ReadOnlySpan<byte> rawUBytes = ciphertext.Slice(0, p.VecNSizeBytes);
+            ReadOnlySpan<byte> rawVBytes = ciphertext.Slice(p.VecNSizeBytes, p.VecN1N2SizeBytes);
+            Load8Arr(u, rawUBytes);
+            u[n64 - 1] &= p.RedMask;
+            Load8Arr(v, rawVBytes);
             ReadOnlySpan<byte> salt = ciphertext.Slice(p.VecNSizeBytes + p.VecN1N2SizeBytes, HqcParameters.SaltBytes);
 
             Span<byte> m = tmp.Slice(0, p.K);
@@ -186,11 +191,11 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
 
             PkeEncrypt(u2, v2, m, theta.Slice(0, HqcParameters.SeedBytes), pk, p);
 
-            // Compare canonical byte representations (matching PQClean vect_compare on u, v)
+            // Compare canonical raw ciphertext bytes (preserving rejection of non-zero padding bits >= N)
             Span<byte> uBytes = mc.Slice(p.K, p.VecNSizeBytes);
             Span<byte> vBytes = mc.Slice(p.K + p.VecNSizeBytes, p.VecN1N2SizeBytes);
-            Store8Arr(uBytes, u);
-            Store8Arr(vBytes, v);
+            rawUBytes.CopyTo(uBytes);
+            rawVBytes.CopyTo(vBytes);
             Store8Arr(u2Bytes, u2);
             Store8Arr(v2Bytes, v2);
 
@@ -241,6 +246,7 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
         {
             VectSetRandom(ref pkExpander, h, p);
             Load8Arr(s, publicKey.Slice(HqcParameters.SeedBytes, p.VecNSizeBytes));
+            s[n64 - 1] &= p.RedMask;
 
             VectSetRandomFixedWeight(ref vecExpander, r1, p.OmegaR, p);
             VectSetRandomFixedWeight(ref vecExpander, r2, p.OmegaR, p);
@@ -357,16 +363,20 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong SingleBitMask(uint pos)
     {
-        ulong ret = 0;
-        ulong mask = 1;
-        for (uint i = 0; i < 64; i++)
-        {
-            uint diff = unchecked(pos - i);
-            ulong eq = unchecked(0UL - (1UL - (((ulong)diff | unchecked(0UL - diff)) >> 63)));
-            ret |= mask & eq;
-            mask <<= 1;
-        }
-        return ret;
+        ulong r = 1UL;
+        ulong m0 = unchecked(0UL - (pos & 1u));
+        r = (r & ~m0) | ((r << 1) & m0);
+        ulong m1 = unchecked(0UL - ((pos >> 1) & 1u));
+        r = (r & ~m1) | ((r << 2) & m1);
+        ulong m2 = unchecked(0UL - ((pos >> 2) & 1u));
+        r = (r & ~m2) | ((r << 4) & m2);
+        ulong m3 = unchecked(0UL - ((pos >> 3) & 1u));
+        r = (r & ~m3) | ((r << 8) & m3);
+        ulong m4 = unchecked(0UL - ((pos >> 4) & 1u));
+        r = (r & ~m4) | ((r << 16) & m4);
+        ulong m5 = unchecked(0UL - ((pos >> 5) & 1u));
+        r = (r & ~m5) | ((r << 32) & m5);
+        return r;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -386,7 +396,7 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
         return CondSub(r, n);
     }
 
-    private static void VectSetRandomFixedWeight(ref SeedExpander ctx, Span<ulong> v, int weight, HqcParameters p)
+    private static unsafe void VectSetRandomFixedWeight(ref SeedExpander ctx, Span<ulong> v, int weight, HqcParameters p)
     {
         Span<byte> randBytes = stackalloc byte[4 * p.OmegaR];
         Span<uint> support = stackalloc uint[p.OmegaR];
@@ -425,22 +435,65 @@ public abstract class HqcEngine : IKeyEncapsulationMechanism, IDisposable
                 bitTab[i] = SingleBitMask(pos);
             }
 
-            for (int i = 0; i < p.VecNSize64; i++)
+            int vec64 = p.VecNSize64;
+            int iWord = 0;
+            fixed (ulong* pv = v)
+            fixed (uint* pIdx = indexTab)
+            fixed (ulong* pBit = bitTab)
             {
-                ulong val = 0;
-                for (int j = 0; j < weight; j++)
+                if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx512F && CpuCapabilities.HasVector512)
                 {
-                    uint diff = unchecked((uint)i - indexTab[j]);
-                    uint eq = 1u ^ ((diff | unchecked(0u - diff)) >> 31);
-                    ulong mask64 = unchecked(0UL - eq);
-                    val |= bitTab[j] & mask64;
+                    Vector512<ulong> step8 = Vector512.Create(8UL);
+                    Vector512<ulong> vIdx = Vector512.Create(0UL, 1UL, 2UL, 3UL, 4UL, 5UL, 6UL, 7UL);
+                    for (; iWord + 8 <= vec64; iWord += 8)
+                    {
+                        Vector512<ulong> acc = Vector512<ulong>.Zero;
+                        for (int j = 0; j < weight; j++)
+                        {
+                            Vector512<ulong> eq = Vector512.Equals(vIdx, Vector512.Create((ulong)pIdx[j]));
+                            acc |= eq & Vector512.Create(pBit[j]);
+                        }
+                        (Vector512.Load(pv + iWord) | acc).Store(pv + iWord);
+                        vIdx += step8;
+                    }
                 }
-                v[i] |= val;
+                else if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx2 && CpuCapabilities.HasVector256)
+                {
+                    Vector256<ulong> step4 = Vector256.Create(4UL);
+                    Vector256<ulong> vIdx = Vector256.Create(0UL, 1UL, 2UL, 3UL);
+                    for (; iWord + 4 <= vec64; iWord += 4)
+                    {
+                        Vector256<ulong> acc = Vector256<ulong>.Zero;
+                        for (int j = 0; j < weight; j++)
+                        {
+                            Vector256<ulong> eq = Vector256.Equals(vIdx, Vector256.Create((ulong)pIdx[j]));
+                            acc |= eq & Vector256.Create(pBit[j]);
+                        }
+                        (Vector256.Load(pv + iWord) | acc).Store(pv + iWord);
+                        vIdx += step4;
+                    }
+                }
+
+                for (; iWord < vec64; iWord++)
+                {
+                    ulong val = 0;
+                    for (int j = 0; j < weight; j++)
+                    {
+                        uint diff = unchecked((uint)iWord - pIdx[j]);
+                        uint eq = 1u ^ ((diff | unchecked(0u - diff)) >> 31);
+                        ulong mask64 = unchecked(0UL - eq);
+                        val |= pBit[j] & mask64;
+                    }
+                    pv[iWord] |= val;
+                }
             }
         }
         finally
         {
             CryptographicOperations.ZeroMemory(randBytes);
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(support));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(indexTab));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(bitTab));
         }
     }
 

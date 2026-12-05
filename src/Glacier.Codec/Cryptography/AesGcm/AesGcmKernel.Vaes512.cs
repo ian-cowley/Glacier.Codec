@@ -7,9 +7,8 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
 /// <summary>
-/// Hardware-accelerated 512-bit pipelined AES-256 CTR encryption/decryption.
-/// Saturated 16-way parallel block encryption (256 bytes per iteration) hides instruction
-/// execution latency and fully saturates superscalar execution pipelines on VAES and AES-NI hardware.
+/// Hardware-accelerated 16-way pipelined AES-256 CTR encryption/decryption using 128-bit AES-NI
+/// (since .NET 10 does not expose 256/512-bit VAES intrinsics).
 /// </summary>
 internal static unsafe class AesGcmKernelVaes512
 {

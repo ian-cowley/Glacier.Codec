@@ -4,7 +4,7 @@ using System;
 using System.Security.Cryptography;
 
 /// <summary>
-/// NIST-selected HQC-256 code-based Key Encapsulation Mechanism (NIST Security Level 5).
+/// HQC-256 Round-4 (2024-02-23 / PQClean) code-based Key Encapsulation Mechanism (Security Level 5).
 /// </summary>
 public sealed class Hqc256 : HqcEngine
 {

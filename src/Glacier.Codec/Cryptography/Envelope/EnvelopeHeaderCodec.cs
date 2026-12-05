@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Glacier.Codec.Cryptography.CommittingAead;
 using Glacier.Codec.Cryptography.PostQuantum;
 using Glacier.Codec.Hashing.Blake3;
+using Glacier.Codec.Memory;
 
 /// <summary>
 /// Serializes, parses, validates, and authenticates GlacierEnvelope v1 headers and recipient slots.
@@ -91,27 +92,36 @@ internal static class EnvelopeHeaderCodec
     public static int ComputeHeaderByteLength(EnvelopeRecipientSet recipients)
     {
         ArgumentNullException.ThrowIfNull(recipients);
-        if (recipients.Count == 0)
-            throw new ArgumentException("At least one recipient is required.", nameof(recipients));
-        if (recipients.Count > EnvelopeConstants.MaxRecipientCount)
-            throw new ArgumentException($"Recipient count exceeds maximum of {EnvelopeConstants.MaxRecipientCount}.", nameof(recipients));
-        if (recipients.Passphrases.Count > EnvelopeConstants.MaxArgon2idSlots)
-            throw new ArgumentException($"Argon2id recipient count exceeds maximum of {EnvelopeConstants.MaxArgon2idSlots}.", nameof(recipients));
+        (EnvelopeRecipientSet.KemTarget[] kems, EnvelopeRecipientSet.PassphraseTarget[] passphrases) = recipients.Snapshot();
+        return ComputeHeaderByteLength(kems, passphrases);
+    }
+
+    private static int ComputeHeaderByteLength(
+        EnvelopeRecipientSet.KemTarget[] kems,
+        EnvelopeRecipientSet.PassphraseTarget[] passphrases)
+    {
+        int count = kems.Length + passphrases.Length;
+        if (count == 0)
+            throw new ArgumentException("At least one recipient is required.");
+        if (count > EnvelopeConstants.MaxRecipientCount)
+            throw new ArgumentException($"Recipient count exceeds maximum of {EnvelopeConstants.MaxRecipientCount}.");
+        if (passphrases.Length > EnvelopeConstants.MaxArgon2idSlots)
+            throw new ArgumentException($"Argon2id recipient count exceeds maximum of {EnvelopeConstants.MaxArgon2idSlots}.");
 
         long total = EnvelopeConstants.FixedHeaderSize + EnvelopeConstants.HeaderMacSize;
-        foreach (EnvelopeRecipientSet.KemTarget kem in recipients.Kems)
+        foreach (EnvelopeRecipientSet.KemTarget kem in kems)
         {
             total = checked(total + EnvelopeConstants.SlotPrefixSize + EnvelopeConstants.KemSlotFixedBodySize + kem.Kem.CiphertextSizeInBytes);
         }
 
-        foreach (EnvelopeRecipientSet.PassphraseTarget _ in recipients.Passphrases)
+        foreach (EnvelopeRecipientSet.PassphraseTarget _ in passphrases)
         {
             total = checked(total + EnvelopeConstants.SlotPrefixSize + EnvelopeConstants.Argon2idSlotBodySize);
         }
 
         if (total > EnvelopeConstants.MaxHeaderBytes)
         {
-            throw new ArgumentException($"Serialized header size ({total} B) exceeds MaxHeaderBytes ({EnvelopeConstants.MaxHeaderBytes} B).", nameof(recipients));
+            throw new ArgumentException($"Serialized header size ({total} B) exceeds MaxHeaderBytes ({EnvelopeConstants.MaxHeaderBytes} B).");
         }
 
         return (int)total;
@@ -125,14 +135,16 @@ internal static class EnvelopeHeaderCodec
         ReadOnlySpan<byte> callerAadDigest32,
         Span<byte> headerDestination)
     {
+        ArgumentNullException.ThrowIfNull(recipients);
         options.Validate();
-        int totalHeaderBytes = ComputeHeaderByteLength(recipients);
+        (EnvelopeRecipientSet.KemTarget[] kemTargets, EnvelopeRecipientSet.PassphraseTarget[] passTargets) = recipients.Snapshot();
+        int totalHeaderBytes = ComputeHeaderByteLength(kemTargets, passTargets);
         if (headerDestination.Length < totalHeaderBytes)
         {
             throw new ArgumentException($"Header destination too small ({headerDestination.Length} B < {totalHeaderBytes} B).", nameof(headerDestination));
         }
 
-        foreach (EnvelopeRecipientSet.PassphraseTarget pass in recipients.Passphrases)
+        foreach (EnvelopeRecipientSet.PassphraseTarget pass in passTargets)
         {
             pass.Parameters.ValidateForEncryption(options.AllowUnsafeWeakArgon2idForTesting);
         }
@@ -146,19 +158,19 @@ internal static class EnvelopeHeaderCodec
         EnvelopeConstants.Magic.CopyTo(fixedHeader.Slice(0, 4));
         BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(4, 2), EnvelopeConstants.CurrentVersion);
         EnvelopeFlags flags = options.SigningCredentials is not null
-            ? EnvelopeFlags.HasSignatureTrailer
+            ? EnvelopeFlags.HasSignatureTrailer | EnvelopeFlags.SignatureCoversHeader
             : EnvelopeFlags.None;
         BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(6, 2), (ushort)flags);
         fixedHeader[8] = (byte)options.AeadAlgorithm;
         // 9..11 Reserved1 = 0
         BinaryPrimitives.WriteUInt32LittleEndian(fixedHeader.Slice(12, 4), (uint)options.ChunkSize);
         envelopeId16.CopyTo(fixedHeader.Slice(16, EnvelopeConstants.EnvelopeIdSize));
-        BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(32, 2), (ushort)recipients.Count);
+        BinaryPrimitives.WriteUInt16LittleEndian(fixedHeader.Slice(32, 2), (ushort)(kemTargets.Length + passTargets.Length));
         // 34..35 Reserved2 = 0
 
         EnvelopeKeySchedule.ExtractImmutableHeaderParams(fixedHeader, immutable34);
 
-        var seenKeyIds = new List<byte[]>(recipients.Kems.Count);
+        var seenKeyIds = new List<byte[]>(kemTargets.Length);
         int offset = EnvelopeConstants.FixedHeaderSize;
         int slotIndex = 0;
 
@@ -170,7 +182,7 @@ internal static class EnvelopeHeaderCodec
         try
         {
             // Write KEM slots
-            foreach (EnvelopeRecipientSet.KemTarget target in recipients.Kems)
+            foreach (EnvelopeRecipientSet.KemTarget target in kemTargets)
             {
                 int kemCtLen = target.Kem.CiphertextSizeInBytes;
                 int bodyLen = EnvelopeConstants.KemSlotFixedBodySize + kemCtLen;
@@ -254,7 +266,7 @@ internal static class EnvelopeHeaderCodec
             }
 
             // Write Argon2id passphrase slots
-            foreach (EnvelopeRecipientSet.PassphraseTarget pass in recipients.Passphrases)
+            foreach (EnvelopeRecipientSet.PassphraseTarget pass in passTargets)
             {
                 int bodyLen = EnvelopeConstants.Argon2idSlotBodySize;
                 Span<byte> slotSpan = headerDestination.Slice(offset, EnvelopeConstants.SlotPrefixSize + bodyLen);
@@ -272,18 +284,20 @@ internal static class EnvelopeHeaderCodec
                 RandomNumberGenerator.Fill(salt);
                 sOff += EnvelopeConstants.Argon2idSaltSize;
 
-                ReadOnlySpan<byte> pwBytes = pass.Utf8Secret is null ? ReadOnlySpan<byte>.Empty : pass.Utf8Secret.ReadOnlySpan;
-                EnvelopeKeySchedule.DeriveArgon2Kek(
-                    pwBytes,
-                    salt,
-                    envelopeId16,
-                    immutable34,
-                    callerAadDigest32,
-                    slotIndex,
-                    pass.Parameters.Iterations,
-                    pass.Parameters.MemoryKb,
-                    pass.Parameters.Parallelism,
-                    kek);
+                using (SecureMemoryLease pwLease = pass.Utf8Secret!.AcquireLease())
+                {
+                    EnvelopeKeySchedule.DeriveArgon2Kek(
+                        pwLease.ReadOnlySpan,
+                        salt,
+                        envelopeId16,
+                        immutable34,
+                        callerAadDigest32,
+                        slotIndex,
+                        pass.Parameters.Iterations,
+                        pass.Parameters.MemoryKb,
+                        pass.Parameters.Parallelism,
+                        kek);
+                }
 
                 Span<byte> wrapNonceSlice = slotSpan.Slice(sOff, EnvelopeConstants.WrapNonceSize);
                 RandomNumberGenerator.Fill(wrapNonceSlice);
@@ -645,7 +659,8 @@ internal static class EnvelopeHeaderCodec
         ParsedHeader header,
         EnvelopeCredentialSet credentials,
         ReadOnlySpan<byte> callerAadDigest32,
-        Span<byte> dekDest32)
+        Span<byte> dekDest32,
+        long maxTotalArgon2idWorkKbIterations = long.MaxValue)
     {
         Span<byte> candidateDek = stackalloc byte[EnvelopeConstants.DekSize];
         Span<byte> kek = stackalloc byte[EnvelopeConstants.DekSize];
@@ -654,14 +669,15 @@ internal static class EnvelopeHeaderCodec
         Span<byte> argonWrapAad = stackalloc byte[148];
         Span<byte> ssStack = stackalloc byte[64];
 
+        (EnvelopeCredentialSet.KemCredential[] kems, EnvelopeCredentialSet.PassphraseCredential[] passphrases) = credentials.Snapshot();
         bool unwrapped = false;
 
         try
         {
             // 1. Always try PQC KEM credentials first so KEM recipients never pay Argon2id cost
-            if (credentials.Kems.Count > 0)
+            if (kems.Length > 0)
             {
-                foreach (EnvelopeCredentialSet.KemCredential cred in credentials.Kems)
+                foreach (EnvelopeCredentialSet.KemCredential cred in kems)
                 {
                     EnvelopeKeySchedule.ComputeSlotKeyId(header.EnvelopeId, cred.Algorithm, cred.PublicKey, expectedKeyId);
 
@@ -676,7 +692,10 @@ internal static class EnvelopeHeaderCodec
                         try
                         {
                             ReadOnlySpan<byte> kemCt = slot.RawSlotBytes.AsSpan(slot.KemCtOffsetInRaw, slot.KemCtLength);
-                            cred.Kem.Decapsulate(cred.SecretKey.ReadOnlySpan, kemCt, ssBuf);
+                            using (SecureMemoryLease skLease = cred.SecretKey.AcquireLease())
+                            {
+                                cred.Kem.Decapsulate(skLease.ReadOnlySpan, kemCt, ssBuf);
+                            }
 
                             EnvelopeKeySchedule.DeriveKemKek(
                                 ssBuf,
@@ -727,16 +746,25 @@ internal static class EnvelopeHeaderCodec
             }
 
             // 2. Try Argon2id passphrase credentials only if KEM credentials did not succeed
-            if (!unwrapped && credentials.Passphrases.Count > 0)
+            if (!unwrapped && passphrases.Length > 0)
             {
-                foreach (EnvelopeCredentialSet.PassphraseCredential passCred in credentials.Passphrases)
+                long cumulativeWork = 0;
+                foreach (EnvelopeCredentialSet.PassphraseCredential passCred in passphrases)
                 {
-                    ReadOnlySpan<byte> pwBytes = passCred.Utf8Secret is null ? ReadOnlySpan<byte>.Empty : passCred.Utf8Secret.ReadOnlySpan;
+                    using SecureMemoryLease pwLease = passCred.Utf8Secret is null ? default : passCred.Utf8Secret.AcquireLease();
+                    ReadOnlySpan<byte> pwBytes = passCred.Utf8Secret is null ? ReadOnlySpan<byte>.Empty : pwLease.ReadOnlySpan;
 
                     foreach (ParsedSlot slot in header.Slots)
                     {
                         if (slot.Type != EnvelopeRecipientType.Argon2idPassphrase)
                             continue;
+
+                        long slotWork = (long)slot.MemoryKb * slot.Iterations;
+                        if (slotWork > maxTotalArgon2idWorkKbIterations - cumulativeWork)
+                        {
+                            throw EnvelopeConstants.CreateAuthException();
+                        }
+                        cumulativeWork += slotWork;
 
                         try
                         {
@@ -853,10 +881,13 @@ internal static class EnvelopeHeaderCodec
             throw EnvelopeConstants.CreateAuthException();
 
         ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(fh.Slice(6, 2));
-        const ushort knownFlagsMask = (ushort)EnvelopeFlags.HasSignatureTrailer;
+        const ushort knownFlagsMask = (ushort)(EnvelopeFlags.HasSignatureTrailer | EnvelopeFlags.SignatureCoversHeader);
         if ((flags & ~knownFlagsMask) != 0)
             throw EnvelopeConstants.CreateAuthException();
-        header.Flags = (EnvelopeFlags)flags;
+        var typedFlags = (EnvelopeFlags)flags;
+        if (typedFlags.HasFlag(EnvelopeFlags.SignatureCoversHeader) && !typedFlags.HasFlag(EnvelopeFlags.HasSignatureTrailer))
+            throw EnvelopeConstants.CreateAuthException();
+        header.Flags = typedFlags;
 
         byte aeadByte = fh[8];
         if (!Enum.IsDefined((CommittingAeadAlgorithm)aeadByte))

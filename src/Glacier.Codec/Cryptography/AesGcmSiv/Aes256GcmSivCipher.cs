@@ -10,6 +10,8 @@ using Glacier.Codec.Memory;
 
 /// <summary>
 /// RFC 8452 AES-256-GCM-SIV deterministic, nonce-misuse resistant AEAD cipher.
+/// Per RFC 8452, decryption derives plaintext before tag verification and zeroes plaintext on failure;
+/// callers must ensure input spans passed to <see cref="Decrypt"/> are not concurrently mutated.
 /// </summary>
 public sealed class Aes256GcmSivCipher : IAeadCipher
 {
@@ -33,7 +35,7 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
         }
 
         _expandedKeys = new SecureMemory(ExpandedKeyBytes);
-        AesGcmKernel.ExpandKey(key, _expandedKeys.Span);
+        AesGcmKernel.ExpandKey(key, _expandedKeys!.Span);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -51,9 +53,14 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
             throw new ArgumentException($"Tag destination must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (ciphertext.Length < plaintext.Length)
             throw new ArgumentException($"Ciphertext destination buffer too small ({ciphertext.Length} bytes) for plaintext ({plaintext.Length} bytes).", nameof(ciphertext));
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
 
+        SecureMemory? expandedKeys = Volatile.Read(ref _expandedKeys);
+        ObjectDisposedException.ThrowIf(expandedKeys is null, this);
+
+        using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
         Aes256GcmSivKernel.Encrypt(
-            _expandedKeys!.ReadOnlySpan,
+            expandedKeysLease.ReadOnlySpan,
             nonce,
             plaintext,
             ciphertext,
@@ -72,13 +79,18 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
         ThrowIfDisposed();
         if (nonce.Length != NonceSize)
             throw new ArgumentException($"Nonce must be exactly {NonceSize} bytes (received {nonce.Length}).", nameof(nonce));
-        if (tag.Length < TagSize)
-            throw new ArgumentException($"Tag must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (tag.Length != TagSize)
+            throw new ArgumentException($"Tag must be exactly {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (plaintext.Length < ciphertext.Length)
             throw new ArgumentException($"Plaintext destination buffer too small ({plaintext.Length} bytes) for ciphertext ({ciphertext.Length} bytes).", nameof(plaintext));
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
 
+        SecureMemory? expandedKeys = Volatile.Read(ref _expandedKeys);
+        ObjectDisposedException.ThrowIf(expandedKeys is null, this);
+
+        using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
         return Aes256GcmSivKernel.Decrypt(
-            _expandedKeys!.ReadOnlySpan,
+            expandedKeysLease.ReadOnlySpan,
             nonce,
             ciphertext,
             tag,
@@ -102,6 +114,7 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
             throw new ArgumentException($"Tag destination must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (ciphertext.Length < plaintext.Length)
             throw new ArgumentException($"Ciphertext destination buffer too small ({ciphertext.Length} bytes) for plaintext ({plaintext.Length} bytes).", nameof(ciphertext));
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
 
         Span<byte> expandedKeys = stackalloc byte[ExpandedKeyBytes];
         try
@@ -127,10 +140,11 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
             throw new ArgumentException($"AES-256-GCM-SIV key must be exactly {KeySize} bytes (received {key.Length}).", nameof(key));
         if (nonce.Length != NonceSize)
             throw new ArgumentException($"Nonce must be exactly {NonceSize} bytes (received {nonce.Length}).", nameof(nonce));
-        if (tag.Length < TagSize)
-            throw new ArgumentException($"Tag must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (tag.Length != TagSize)
+            throw new ArgumentException($"Tag must be exactly {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (plaintext.Length < ciphertext.Length)
             throw new ArgumentException($"Plaintext destination buffer too small ({plaintext.Length} bytes) for ciphertext ({ciphertext.Length} bytes).", nameof(plaintext));
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
 
         Span<byte> expandedKeys = stackalloc byte[ExpandedKeyBytes];
         try
@@ -148,8 +162,7 @@ public sealed class Aes256GcmSivCipher : IAeadCipher
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _expandedKeys?.Dispose();
-            _expandedKeys = null;
+            Interlocked.Exchange(ref _expandedKeys, null)?.Dispose();
             GC.SuppressFinalize(this);
         }
     }

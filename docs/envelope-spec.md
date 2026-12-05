@@ -1,6 +1,7 @@
 # GlacierEnvelope v1 (`.gpqc`) Cryptographic Specification
 
-**Status:** Draft v1.1 (Stage 1 Spec Debate — Revised)  
+**Status:** Implemented (`v1.6.0`)
+
 **Target Assembly:** `Glacier.Codec` (`net10.0`, `IsAotCompatible=true`, `IsTrimmable=true`, `TreatWarningsAsErrors=true`)  
 **Namespace:** `Glacier.Codec.Cryptography.Envelope`
 
@@ -10,16 +11,16 @@
 
 `GlacierEnvelope` (`.gpqc` v1) is a streaming, multi-recipient, crypto-agile post-quantum authenticated file/stream envelope built exclusively from `Glacier.Codec` primitives:
 
-- **Post-Quantum & Hybrid KEMs:** Built-in `KemAlgorithm` variants (`1..11`) via `KemFactory`, defaulting to **`KemAlgorithm.MlKem1024Hqc256`** (pairing CNSA 2.0 `ML-KEM-1024` Module-LWE with `HQC-256` Quasi-Cyclic code-based hardness for zero shared mathematical assumptions; `KemAlgorithm.MlKem1024` is also available for pure CNSA 2.0 interop alongside 256-bit AEAD).
+- **Post-Quantum & Hybrid KEMs:** Built-in `KemAlgorithm` variants (`1..11`) via `KemFactory`, defaulting to **`KemAlgorithm.MlKem1024Hqc256`** (pairing CNSA 2.0 `ML-KEM-1024` Module-LWE with HQC Round-4 `HQC-256` Quasi-Cyclic code-based hardness for zero shared mathematical assumptions; `KemAlgorithm.MlKem1024` is also available for pure CNSA 2.0 interop alongside 256-bit AEAD).
 - **Memory-Hard Passphrase Slots:** RFC 9106 `Argon2id` with mandatory production cost floors (`>= 64 MiB`, `>= 3` passes, or `>= 2 GiB`, `>= 1` pass) and strict anti-DoS ceilings.
-- **Key-Committing Streaming AEAD:** `CommittingAeadCipher` (BLAKE3 CMT-4 wrapping `Aes256GcmSiv` [default, RFC 8452], `Aes256Gcm`, or `XChaCha20Poly1305`), producing a 48-byte tag (`commitment[32] || innerTag[16]`) per chunk and per key-wrap slot.
+- **Key-Committing Streaming AEAD:** `CommittingAeadCipher` (BLAKE3 CMT-1 wrapping `Aes256GcmSiv` [default, RFC 8452], `Aes256Gcm`, or `XChaCha20Poly1305`), producing a 48-byte tag (`commitment[32] || innerTag[16]`) per chunk and per key-wrap slot.
 - **Zero-Allocation / Zero-Retention Secrets:** `SecureMemory` and `UnmanagedSlabPool` for unmanaged secret handling (`SlabLease` on synchronous paths; `SecureBuffer : MemoryManager<byte>` backed by `SecureMemory` on `async` paths), `ReadOnlySpan<char>` / `ReadOnlySpan<byte>` passphrase inputs without `string` retention, and deterministic `CryptographicOperations.ZeroMemory` in `finally` blocks.
 
 ### Security Guarantees
-1. **IND-CCA2 / INT-CTXT / CMT-4 Key Commitment:** Neither an external attacker nor a malicious sender can cause two distinct keys or recipient slots to decrypt the same ciphertext, nor forge/strip/downgrade header or chunk metadata.
+1. **IND-CCA2 / INT-CTXT / CMT-1 Key Commitment:** Neither an external attacker nor a malicious sender can cause two distinct keys or recipient slots to decrypt the same ciphertext, nor forge/strip/downgrade header or chunk metadata. Note that in **unsigned** multi-recipient envelopes (`Flags = 0`), every authorized recipient unwraps the same `DEK`, so fellow recipients share the symmetric `PayloadKey`/`HeaderMacKey` and could forge chunks or headers; require a `"GSIG"` sender signature (`EnvelopeDecryptionOptions.CreateStrictSigned(...)` / `RequireSignature = true`) whenever multi-recipient insider forgery must be prevented.
 2. **Tag-Before-Release:**
-   - **Streaming (`Stream`):** No decrypted plaintext byte of chunk $i$ is written to the caller's `destination` stream until chunk $i$'s 48-byte CMT-4 tag has been verified in constant time inside an internal unmanaged staging buffer (and for the final chunk, until trailing-EOF has also been verified).
-   - **In-Memory (`Span` / `TryDecrypt`):** All chunks are verified into an internal unmanaged buffer (`SlabLease` or `SecureMemory`) and **zero bytes** are copied into caller `destination` until 100% of the envelope (header, all chunks, and EOF) authenticates cleanly.
+   - **Streaming (`Stream`):** No decrypted plaintext byte of chunk $i$ is written to the caller's `destination` stream until chunk $i$'s 48-byte CMT-1 tag has been verified in constant time inside an internal unmanaged staging buffer (and for the final chunk, until `"GSIG"` trailer / trailing-EOF has also been verified). When `EnvelopeDecryptionOptions.RequireSignatureBeforeRelease = true` (or `CreateStrictSigned(...)`), `VerifiedPlaintextSpool` stages up to `4 MiB` in unmanaged `SecureBuffer`s and transparently spills larger payloads to an ephemerally `Aes256GcmSiv`-encrypted temporary file (`FileOptions.DeleteOnClose`) until the `"GSIG"` signature authenticates cleanly before flushing plaintext to `destination`.
+   - **In-Memory (`Span` / `TryDecrypt`):** All chunks (and any `"GSIG"` trailer) are verified into an internal unmanaged buffer (`SlabLease` or `SecureMemory`) and **zero bytes** are copied into caller `destination` (and no caller buffer-size exception or output array allocation occurs) until 100% of the envelope authenticates cleanly.
 3. **Oracle-Free Error Handling:** All cryptographic, header-bound, KEM decapsulation, key-wrap, `HeaderMac`, chunk-tag, truncation, and trailing-byte failures surface as `CryptographicException` with a single uniform message (`"GlacierEnvelope authentication or decryption failed."`).
 4. **Honest Rotation Semantics:** `RewrapRecipients` explicitly updates only the header access table under the **existing** DEK (and cannot revoke an adversary who captured the prior header/DEK). Full cryptographic revocation requires `RotateDataKey` / `RekeyStream`, which generates a fresh `DEK` and `EnvelopeId` and re-encrypts the entire stream.
 
@@ -45,7 +46,7 @@ All multi-byte integers are encoded in **Little-Endian (LE)** byte order.
 | ...                                      |
 | ChunkFrame[M-1] (isFinal=1)    (var)     |
 +------------------------------------------+
-| [Optional Item #2 Trailer if Flag bit 0] |  <-- Prohibited in v1 (Flags MUST be 0)
+| [Optional `"GSIG"` Signature Trailer if Flag bit 0] |  <-- See §7 (`EnvelopeFlags.HasSignatureTrailer`)
 +------------------------------------------+
 ```
 
@@ -55,7 +56,7 @@ All multi-byte integers are encoded in **Little-Endian (LE)** byte order.
 | :--- | :--- | :--- | :--- | :--- |
 | `0..3` | 4 | `Magic` | `byte[4]` | ASCII `"GPQC"` (`0x47, 0x50, 0x51, 0x43`) |
 | `4..5` | 2 | `FormatVersion` | `uint16` | Must equal `1` (`0x0001`) |
-| `6..7` | 2 | `Flags` | `uint16` | `EnvelopeFlags` bitmask. Bit `0` (`0x0001`) is reserved for `HasSignatureTrailer` (Item #2). Bits `1..15` reserved. **v1 decoders MUST reject `Flags != 0`.** |
+| `6..7` | 2 | `Flags` | `uint16` | `EnvelopeFlags` bitmask. Bit `0` (`0x0001`): `HasSignatureTrailer`; Bit `1` (`0x0002`, v1.6.0+): `SignatureCoversHeader` (only valid with bit `0`; binds `FixedHeader \|\| AllRecipientSlots` into DEK-less signature verification). Bits `2..15` reserved (must be `0`). |
 | `8` | 1 | `AeadAlgorithm` | `byte` | `1 = Aes256Gcm`, `2 = XChaCha20Poly1305`, `3 = Aes256GcmSiv` (default `3`). Any other value rejected. |
 | `9..11` | 3 | `Reserved1` | `byte[3]` | Must be `0x00, 0x00, 0x00`. Non-zero rejected. |
 | `12..15` | 4 | `ChunkSize` | `uint32` | Plaintext chunk size in bytes. Bounds: `[MinChunkSize, MaxChunkSize]` = `[4096, 4_194_304]` (4 KiB .. 4 MiB). Default: `65_536` (64 KiB). |
@@ -87,16 +88,16 @@ Each of the `RecipientCount` slots has the following 6-byte outer prefix:
 | `1..32` | 32 | `KeyId` | `byte[32]` | Envelope-salted recipient key identifier: `BLAKE3("Glacier.Envelope.v1.SlotKeyId" || EnvelopeId[16] || KemAlgorithm(1) || PublicKey)`. |
 | `33..36` | 4 | `KemCiphertextLength` | `uint32` | Must equal `kem.CiphertextSizeInBytes` AND `SlotBodyLength` must equal `129 + KemCiphertextLength`. |
 | `37..` | `KemCtLen` | `KemCiphertext` | `byte[]` | Output of `kem.Encapsulate(publicKey, ...)`. |
-| `+0..+11` | 12 | `WrapNonce` | `byte[12]` | 96-bit CSPRNG nonce for `Aes256GcmSiv` CMT-4 key wrap. |
+| `+0..+11` | 12 | `WrapNonce` | `byte[12]` | 96-bit CSPRNG nonce for `Aes256GcmSiv` CMT-1 key wrap. |
 | `+12..+43` | 32 | `WrappedDek` | `byte[32]` | Encrypted 32-byte `DEK`. |
-| `+44..+91` | 48 | `WrapTag` | `byte[48]` | BLAKE3 CMT-4 tag (`commitment[32] || gcmSivTag[16]`). |
+| `+44..+91` | 48 | `WrapTag` | `byte[48]` | BLAKE3 CMT-1 tag (`commitment[32] || gcmSivTag[16]`). |
 
 *Note on `KeyId` Privacy & UKS Resistance:* Including `EnvelopeId` in `KeyId` makes recipient slots unlinkable across distinct envelopes to observers lacking the recipient's public key, while binding `KeyId` into the KEK and `WrapAad` prevents key-ID spoofing and unknown-key-share (UKS) transplantation.
 
 #### 2.3.2 SlotType `2`: `Argon2idPassphrase` Body
 
 - **Pre-Allocation Validation:** `SlotBodyLength` MUST equal **`137` bytes** (`4 + 4 + 4 + 1 + 32 + 12 + 32 + 48`). Any other length is rejected immediately without allocation.
-- **Per-Envelope Argon2id Slot Cap:** To prevent `64x` Argon2id CPU/RAM DoS amplification, an envelope MAY contain at most **`MaxArgon2idSlots = 8`** Type 2 slots (configurable downward via `EnvelopeDecryptionOptions.MaxArgon2idSlots`, default `8`, hard cap `8`). Exceeding this cap is rejected on `Encrypt`, `Decrypt`, `RewrapRecipients`, `RotateDataKey`, and `InspectHeader` **before** running any Argon2id derivation.
+- **Per-Envelope Argon2id Slot Cap & Cumulative Work Budget:** To prevent `64x` Argon2id CPU/RAM DoS amplification, an envelope MAY contain at most **`EnvelopeConstants.MaxArgon2idSlots = 8`** Type 2 slots on the wire (`Encrypt` enforces `<= 8`), while `EnvelopeDecryptionOptions.MaxArgon2idSlots` defaults to **`4`** (configurable up to `8`) and `EnvelopeDecryptionOptions.MaxTotalArgon2idWorkKbIterations` caps `sum(MemoryKb * Iterations)` across attempted derivations (default `524_288 * 16 = 8_388_608` KiB·iterations). Exceeding these bounds is rejected **before** running any Argon2id derivation.
 
 | Offset | Size | Field | Type | Constraints / Semantics |
 | :--- | :--- | :--- | :--- | :--- |
@@ -105,9 +106,9 @@ Each of the `RecipientCount` slots has the following 6-byte outer prefix:
 | `8..11` | 4 | `Parallelism` | `uint32` | Argon2id lanes $p$. |
 | `12` | 1 | `SaltLength` | `byte` | Must equal `32` in v1. |
 | `13..44` | 32 | `Salt` | `byte[32]` | 256-bit CSPRNG salt. |
-| `45..56` | 12 | `WrapNonce` | `byte[12]` | 96-bit CSPRNG nonce for `Aes256GcmSiv` CMT-4 key wrap. |
+| `45..56` | 12 | `WrapNonce` | `byte[12]` | 96-bit CSPRNG nonce for `Aes256GcmSiv` CMT-1 key wrap. |
 | `57..88` | 32 | `WrappedDek` | `byte[32]` | Encrypted 32-byte `DEK`. |
-| `89..136` | 48 | `WrapTag` | `byte[48]` | BLAKE3 CMT-4 tag (`commitment[32] || gcmSivTag[16]`). |
+| `89..136` | 48 | `WrapTag` | `byte[48]` | BLAKE3 CMT-1 tag (`commitment[32] || gcmSivTag[16]`). |
 
 **Mandatory RFC 9106 Argon2id Floors & Anti-DoS Ceilings (Symmetric on Encrypt & Decrypt):**
 - **Production Cost Floor** (enforced on **both** `Encrypt` and `Decrypt` / `RewrapRecipients` / `RotateDataKey` unless caller explicitly sets `AllowUnsafeWeakArgon2idForTesting = true`):
@@ -185,7 +186,7 @@ Each payload chunk `i` (`0, 1, 2, ...`, checked `uint64`) has wire layout:
 
 ```text
 +--------------------+------------------------+------------------+------------------+
-| ChunkFlags (1 B)   | PlaintextLength (4 B)  | Ciphertext (L B) | CMT-4 Tag (48 B) |
+| ChunkFlags (1 B)   | PlaintextLength (4 B)  | Ciphertext (L B) | CMT-1 Tag (48 B) |
 +--------------------+------------------------+------------------+------------------+
 ```
 
@@ -254,7 +255,7 @@ Each payload chunk `i` (`0, 1, 2, ...`, checked `uint64`) has wire layout:
 
 | Operation | Generates Fresh DEK & EnvelopeId? | Re-encrypts Payload Chunks? | Revokes Adversary Who Captured Old Header/DEK? | Use Case |
 | :--- | :---: | :---: | :---: | :--- |
-| **`RewrapRecipients` / `RewrapRecipientsAsync`** | **No** (reuses existing `DEK` & `EnvelopeId`) | **No** (preserves `Flags`, `AeadAlgorithm`, `ChunkSize`, `EnvelopeId`, and `CallerAad`; verifies every chunk's CMT-4 tag + trailing EOF while copying chunks verbatim with new recipient table & `HeaderMac`) | **NO** — An adversary with the prior `.gpqc` header + prior key can still unwrap `DEK` and decrypt both old and new files. | Adding/updating authorized recipients without re-encrypting multi-GB payload. |
+| **`RewrapRecipients` / `RewrapRecipientsAsync`** | **No** (reuses existing `DEK` & `EnvelopeId`) | **No** (preserves `Flags`, `AeadAlgorithm`, `ChunkSize`, `EnvelopeId`, and `CallerAad`; verifies every chunk's CMT-1 tag + trailing EOF while copying chunks verbatim with new recipient table & `HeaderMac`) | **NO** — An adversary with the prior `.gpqc` header + prior key can still unwrap `DEK` and decrypt both old and new files. | Adding/updating authorized recipients without re-encrypting multi-GB payload. |
 | **`RotateDataKey` / `RotateDataKeyAsync` (`RekeyStream`)** | **Yes** (fresh CSPRNG `DEK` + `EnvelopeId`) | **Yes** (streams-decrypts old chunks and streams-encrypts new chunks under fresh `DEK` & nonces) | **Yes** (for rotated ciphertext; prior ciphertext snapshots already captured by an adversary remain readable under the old DEK) | True key rotation / recipient revocation for newly encrypted data. |
 
 - On non-seekable `Stream` destinations in `RewrapRecipients`, the new header is written first, followed by chunk-by-chunk verified ciphertext copies; if a corrupted chunk is encountered mid-stream, `destination` will contain only partial ciphertext and `CryptographicException` is thrown.
@@ -267,10 +268,11 @@ Each payload chunk `i` (`0, 1, 2, ...`, checked `uint64`) has wire layout:
 All public types reside in `Glacier.Codec.Cryptography.Envelope`, fully Native AOT & trimming compatible (zero reflection):
 
 - `EnvelopeConstants` — wire constants, defaults (`DefaultKemAlgorithm = KemAlgorithm.MlKem1024Hqc256`, `DefaultAeadAlgorithm = CommittingAeadAlgorithm.Aes256GcmSiv`, `DefaultChunkSize = 65536`), and bounds (`MinChunkSize = 4096`, `MaxChunkSize = 4_194_304`, `MaxRecipientCount = 64`, `MaxArgon2idSlots = 8`, `MaxHeaderBytes = 4_194_304`, `MinArgon2idMemoryKb = 65_536`, `MinArgon2idIterations = 3`, `DefaultMaxArgon2idMemoryKb = 524_288`, `HardMaxArgon2idMemoryKb = 2_097_152`, `DefaultMaxArgon2idIterations = 16`, `HardMaxArgon2idIterations = 32`, `MaxArgon2idParallelism = 16`).
-- `EnvelopeFlags : ushort` — `[Flags]` (`None = 0`, `HasSignatureTrailer = 1`).
+- `EnvelopeFlags : ushort` — `[Flags]` (`None = 0`, `HasSignatureTrailer = 1`, `SignatureCoversHeader = 2`).
 - `EnvelopeRecipientType : byte` — `PqcKem = 1`, `Argon2idPassphrase = 2`.
 - `EnvelopeArgon2idParameters` — `{ Iterations, MemoryKb, Parallelism }` with `EnvelopeArgon2idParameters.Default = (Iterations: 3, MemoryKb: 65_536, Parallelism: 4)` (RFC 9106 §4.2) and symmetric RFC 9106 validation.
-- `EnvelopeEncryptionOptions` / `EnvelopeDecryptionOptions` — algorithm, chunk size, DoS bounds (`MaxArgon2idSlots`, `MaxArgon2idMemoryKb`, `MaxArgon2idIterations`, `MaxArgon2idParallelism`), and explicit `AllowUnsafeWeakArgon2idForTesting` opt-in (`false` by default).
+- `EnvelopeEncryptionOptions` — `AeadAlgorithm`, `ChunkSize`, `AllowUnsafeWeakArgon2idForTesting` (`false` by default), `SigningCredentials`, `AllowDropSignatureOnRotate`, and `AllowResignUnauthenticatedSource`.
+- `EnvelopeDecryptionOptions` — `MaxChunkSize`, `MaxRecipientCount`, `MaxHeaderBytes`, `MaxArgon2idSlots` (default `4`), `MaxTotalArgon2idWorkKbIterations` (default `8_388_608`), `MaxArgon2idMemoryKb`, `MaxArgon2idIterations`, `MaxArgon2idParallelism`, `AllowUnsafeWeakArgon2idForTesting`, `ExpectedSigners`, `RequireSignature`, `AllowUnverifiedSignatureTrailer`, `RequireSignatureBeforeRelease`, and `CreateStrictSigned(EnvelopeVerifierSet)`.
 - `EnvelopeRecipientSet : IDisposable` — collects KEM public keys (`AddKem(KemAlgorithm, ReadOnlySpan<byte> publicKey)`) and passphrases (`AddPassphrase(ReadOnlySpan<char>)` / `AddPassphrase(ReadOnlySpan<byte>)`, encoded into `SecureMemory`, zeroed on `Dispose()`).
 - `EnvelopeCredentialSet : IDisposable` — holds decryption credentials:
   - `AddKem(in KemKeyPair keyPair)` and `AddKem(KemAlgorithm algorithm, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> secretKey)` **copy** `publicKey` and `secretKey` into `EnvelopeCredentialSet`-owned `SecureMemory` (preventing use-after-dispose if caller disposes `KemKeyPair` early).
@@ -297,13 +299,16 @@ All public types reside in `Glacier.Codec.Cryptography.Envelope`, fully Native A
 
 ---
 
-## 7. Embedded Post-Quantum Signature Trailer (`"GSIG"`, Active in v1.5.0)
+## 7. Embedded Post-Quantum Signature Trailer (`"GSIG"`, Active in v1.5.0+)
 
-Activated in `Glacier.Codec` v1.5.0 (preserving 100% backward compatibility with `Flags = 0` unsigned envelopes):
-- `EnvelopeFlags.HasSignatureTrailer = 0x0001` signals an embedded post-quantum `"GSIG"` trailer immediately following the final `ChunkFrame`. Unknown flag bits `(flags & ~0x0001) != 0` remain fail-closed (`CryptographicException`).
+Activated in `Glacier.Codec` v1.5.0 and hardened with DEK-less header binding in v1.6.0 (preserving 100% backward compatibility with `Flags = 0` unsigned envelopes and legacy v1.5.0 `Flags = 0x0001` envelopes):
+- `EnvelopeFlags.HasSignatureTrailer = 0x0001` signals an embedded post-quantum `"GSIG"` trailer immediately following the final `ChunkFrame`; `EnvelopeFlags.SignatureCoversHeader = 0x0002` (set by all v1.6.0+ writers alongside `HasSignatureTrailer`) binds `FixedHeader || AllRecipientSlotsBytes` into the DEK-less verification transcript. Unknown flag bits `(flags & ~0x0003) != 0`, or `SignatureCoversHeader` without `HasSignatureTrailer`, remain fail-closed (`CryptographicException`).
 - Supported wire algorithms: built-in NIST FIPS 204 `ML-DSA` (`MlDsa65`, `MlDsa87`), NIST FIPS 205 `SLH-DSA` (`SlhDsaShake128f`, `SlhDsaShake256f`, `SlhDsaShake256s`), and CNSA 2.0 hybrid `MlDsa87SlhDsaShake256s` (`CustomHybrid = 255` is rejected on wire headers).
 - Trailer wire layout:
   `TrailerMagic("GSIG")[4] || TrailerVersion(1)[1] || SigAlgorithm[1] || SignerKeyId[32] || SigLen(LE32)[4] || SignatureBytes[SigLen]` (`SigLen <= 65536`, fixed overhead `42 B`, total `<= 65578 B`).
-- The signature signs `BLAKE3("Glacier.Envelope.v1.SignatureTranscript" || HeaderMac[32] || ChunkTranscriptDigest[32])` with pure context `"Glacier.Envelope.v1.Sig"u8`, where `ChunkTranscriptDigest` is initialized with `"Glacier.Envelope.v1.ChunkTranscript"u8 || HeaderMac[32]` and absorbs every chunk's index, flags, plaintext length, deterministic nonce, ciphertext, and tag.
-- Because `Flags` is covered by `ImmutableHeaderParams`, `HeaderMac`, `WrapAad`, and every chunk's `HeaderAadDigest`, an attacker cannot strip, downgrade, or inject `HasSignatureTrailer` without breaking authentication.
-- See [pqc-signatures-spec.md](pqc-signatures-spec.md) for full `VerifySignature`, fail-closed policy, `RewrapRecipients` refusal, and `RotateDataKey` re-signing rules.
+- **Signed Transcript:**
+  - **v1.6.0+ (`SignatureCoversHeader` set):** `HeaderDigest[32] = BLAKE3("Glacier.Envelope.v2.HeaderDigest"u8 || FixedHeader[36] || AllRecipientSlotsBytes)` and `ChunkTranscriptDigest` is initialized with `"Glacier.Envelope.v2.ChunkTranscript"u8 || HeaderDigest[32] || HeaderMac[32]`, then absorbs every chunk's index, flags, plaintext length, deterministic nonce, ciphertext, and tag.
+  - **Legacy v1.5.0 (`SignatureCoversHeader` unset):** `ChunkTranscriptDigest` is initialized with `"Glacier.Envelope.v1.ChunkTranscript"u8 || HeaderMac[32]` and absorbs the same per-chunk records.
+  - Both paths sign `BLAKE3("Glacier.Envelope.v1.SignatureTranscript" || HeaderMac[32] || ChunkTranscriptDigest[32])` with pure context `"Glacier.Envelope.v1.Sig"u8`.
+- Because `Flags` is covered by `ImmutableHeaderParams`, `HeaderMac`, `WrapAad`, and every chunk's `HeaderAadDigest`, an attacker cannot strip, downgrade, or inject `HasSignatureTrailer` or `SignatureCoversHeader` without breaking authentication.
+- See [pqc-signatures-spec.md](pqc-signatures-spec.md) for full `VerifySignature`, fail-closed policy, `RewrapRecipients` refusal (`NotSupportedException` on signed envelopes), and `RotateDataKey` re-signing rules.

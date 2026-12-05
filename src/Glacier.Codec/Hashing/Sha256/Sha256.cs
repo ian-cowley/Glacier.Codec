@@ -58,46 +58,60 @@ public static class Sha256
         }
 
         Span<byte> actualDigest = stackalloc byte[HashSizeInBytes];
-        Hash(source, actualDigest);
-        return CryptographicOperations.FixedTimeEquals(actualDigest, expectedDigest);
+        try
+        {
+            Hash(source, actualDigest);
+            return CryptographicOperations.FixedTimeEquals(actualDigest, expectedDigest);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(actualDigest);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeHashCore(ReadOnlySpan<byte> source, Span<byte> destination)
     {
         Sha256State state = Sha256State.CreateInitial();
-        int fullBlocks = source.Length / BlockSizeInBytes;
-        int processedBytes = fullBlocks * BlockSizeInBytes;
-
-        if (fullBlocks > 0)
-        {
-            Sha256Kernel.CompressBlocks(ref state, source.Slice(0, processedBytes));
-        }
-
-        ReadOnlySpan<byte> remainder = source.Slice(processedBytes);
         Span<byte> padBuffer = stackalloc byte[128];
-        remainder.CopyTo(padBuffer);
-        int padLen = remainder.Length;
-
-        padBuffer[padLen++] = 0x80;
-
-        int totalBlocks;
-        if (padLen <= 56)
+        try
         {
-            padBuffer.Slice(padLen, 56 - padLen).Clear();
-            BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(56, 8), (ulong)source.Length * 8UL);
-            totalBlocks = 1;
-        }
-        else
-        {
-            padBuffer.Slice(padLen, 64 - padLen).Clear();
-            padBuffer.Slice(64, 56).Clear();
-            BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(120, 8), (ulong)source.Length * 8UL);
-            totalBlocks = 2;
-        }
+            int fullBlocks = source.Length / BlockSizeInBytes;
+            int processedBytes = fullBlocks * BlockSizeInBytes;
 
-        Sha256Kernel.CompressBlocks(ref state, padBuffer.Slice(0, totalBlocks * BlockSizeInBytes));
-        state.WriteDigest(destination);
-        CryptographicOperations.ZeroMemory(padBuffer);
+            if (fullBlocks > 0)
+            {
+                Sha256Kernel.CompressBlocks(ref state, source.Slice(0, processedBytes));
+            }
+
+            ReadOnlySpan<byte> remainder = source.Slice(processedBytes);
+            remainder.CopyTo(padBuffer);
+            int padLen = remainder.Length;
+
+            padBuffer[padLen++] = 0x80;
+
+            int totalBlocks;
+            if (padLen <= 56)
+            {
+                padBuffer.Slice(padLen, 56 - padLen).Clear();
+                BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(56, 8), (ulong)source.Length * 8UL);
+                totalBlocks = 1;
+            }
+            else
+            {
+                padBuffer.Slice(padLen, 64 - padLen).Clear();
+                padBuffer.Slice(64, 56).Clear();
+                BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(120, 8), (ulong)source.Length * 8UL);
+                totalBlocks = 2;
+            }
+
+            Sha256Kernel.CompressBlocks(ref state, padBuffer.Slice(0, totalBlocks * BlockSizeInBytes));
+            state.WriteDigest(destination);
+        }
+        finally
+        {
+            state.Zeroize();
+            CryptographicOperations.ZeroMemory(padBuffer);
+        }
     }
 }

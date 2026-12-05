@@ -8,6 +8,19 @@ using System.Runtime.Intrinsics;
 using Glacier.Codec.Memory;
 
 /// <summary>
+/// Compression level presets for <see cref="Lz4Codec"/> and <see cref="Lz4FrameCodec"/>.
+/// </summary>
+public enum Lz4CompressionLevel
+{
+    /// <summary>Fastest compression with higher skip-ahead acceleration on incompressible data.</summary>
+    Fast = 0,
+    /// <summary>Standard LZ4 speed/ratio balance with adaptive skip-ahead on incompressible regions.</summary>
+    Default = 1,
+    /// <summary>High-compression LZ4-HC style hash-chain search with lazy matching.</summary>
+    High = 2
+}
+
+/// <summary>
 /// Ultra-high-throughput LZ4 block compressor and decompressor conforming to the official LZ4 block specification.
 /// Features SIMD Vector256/Vector128 match extension, 64-bit word diffing, branchless wild-copy, and self-referential RLE resolution.
 /// Zero GC heap allocations on hot paths via unmanaged slab pool.
@@ -38,12 +51,19 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
     }
 
     /// <summary>
-    /// Compresses uncompressed data into LZ4 block format.
+    /// Compresses uncompressed data into LZ4 block format using the default compression level.
+    /// </summary>
+    public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination)
+        => Compress(source, destination, Lz4CompressionLevel.Default);
+
+    /// <summary>
+    /// Compresses uncompressed data into LZ4 block format using the specified compression level.
     /// </summary>
     /// <param name="source">Source uncompressed byte span.</param>
     /// <param name="destination">Destination span for compressed block.</param>
+    /// <param name="level">Compression level preset.</param>
     /// <returns>Number of compressed bytes written.</returns>
-    public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination)
+    public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination, Lz4CompressionLevel level)
     {
         int srcLen = source.Length;
         if (srcLen == 0)
@@ -58,6 +78,13 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
         {
             return EmitLiteralOnlySequence(source, destination);
         }
+
+        if (level == Lz4CompressionLevel.High)
+        {
+            return CompressHigh(source, destination);
+        }
+
+        int accelStepIncrement = level == Lz4CompressionLevel.Fast ? 2 : 1;
 
         fixed (byte* pSource = source)
         fixed (byte* pDest = destination)
@@ -83,13 +110,16 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
             // Main search loop
             while (ip < mflimit)
             {
-                int forwardStep = 1;
+                int searchMatchNb = 1 << 6;
                 byte* match;
                 int refIdx;
 
-                // Find match candidate
+                // Find match candidate with adaptive skip-ahead on incompressible regions
                 while (true)
                 {
+                    int step = searchMatchNb >> 6;
+                    searchMatchNb += accelStepIncrement;
+
                     forwardH = (uint)Lz4MatchFinder.ComputeHash(ip);
                     refIdx = hashTable[forwardH];
                     hashTable[forwardH] = (int)(ip - pSource);
@@ -97,15 +127,14 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
                     if (refIdx >= 0 && (ip - (pSource + refIdx)) <= Lz4Constants.MaxDistance)
                     {
                         match = pSource + refIdx;
-                        if (BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(ip, 4)) ==
-                            BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(match, 4)))
+                        if (Unsafe.ReadUnaligned<uint>(ip) == Unsafe.ReadUnaligned<uint>(match))
                         {
                             // 4-byte match confirmed!
                             break;
                         }
                     }
 
-                    ip += forwardStep;
+                    ip += step;
                     if (ip >= mflimit) goto _last_literals;
                 }
 
@@ -249,8 +278,12 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
             byte* op = opBase;
             byte* oend = pDest + destination.Length;
 
+            bool sawMatch = false;
+            bool endedWithMatch = false;
+
             while (ip < iend)
             {
+                endedWithMatch = false;
                 // 1. Read Token
                 byte token = *ip++;
                 int literalLength = (token >> 4) & 0x0F;
@@ -326,8 +359,20 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
                 }
 
                 // Check if end of block reached (final sequence has no match)
-                if (ip >= iend) break;
+                if (ip >= iend)
+                {
+                    if (tokenMatch != 0)
+                    {
+                        throw new InvalidDataException("LZ4 final sequence must not specify a match length.");
+                    }
+                    if (sawMatch && literalLength < Lz4Constants.LastLiterals)
+                    {
+                        throw new InvalidDataException($"LZ4 block containing matches must end with at least {Lz4Constants.LastLiterals} literals.");
+                    }
+                    break;
+                }
 
+                sawMatch = true;
                 // 4. Read 2-byte Match Offset
                 if (ip + 2 > iend) throw new InvalidDataException("LZ4 truncated match offset.");
                 ushort offset = BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(ip, 2));
@@ -435,6 +480,13 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
                         *op++ = *mSrc++;
                     }
                 }
+
+                endedWithMatch = true;
+            }
+
+            if (endedWithMatch)
+            {
+                throw new InvalidDataException("LZ4 block must terminate with a literal-only sequence.");
             }
 
             return (int)(op - opBase);
@@ -469,5 +521,185 @@ public sealed unsafe class Lz4Codec : ICompressionCodec
         source.CopyTo(destination.Slice(dstIdx, litLen));
         dstIdx += litLen;
         return dstIdx;
+    }
+
+    private static int CompressHigh(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        const int HcHashEntries = 65536;
+        const int HcChainSize = 65536;
+        const int MaxProbes = 16;
+
+        fixed (byte* pSource = source)
+        fixed (byte* pDest = destination)
+        {
+            byte* ip = pSource;
+            byte* anchor = ip;
+            byte* iend = pSource + source.Length;
+            byte* mflimit = iend - Lz4Constants.MfLimit;
+            byte* matchlimit = iend - Lz4Constants.LastLiterals;
+
+            byte* op = pDest;
+            byte* oend = pDest + destination.Length;
+
+            using var lease = UnmanagedSlabPool.Shared.Rent((HcHashEntries + HcChainSize) * sizeof(int));
+            int* hashTable = (int*)lease.Pointer;
+            int* chainTable = hashTable + HcHashEntries;
+            new Span<int>(hashTable, HcHashEntries + HcChainSize).Fill(-1);
+
+            uint h0 = (Unsafe.ReadUnaligned<uint>(ip) * Lz4Constants.KnuthFactor) >> 16;
+            hashTable[h0] = 0;
+            ip++;
+
+            while (ip < mflimit)
+            {
+                int ipIdx = (int)(ip - pSource);
+                uint h = (Unsafe.ReadUnaligned<uint>(ip) * Lz4Constants.KnuthFactor) >> 16;
+                int refIdx = hashTable[h];
+                chainTable[ipIdx & 0xFFFF] = refIdx;
+                hashTable[h] = ipIdx;
+
+                uint ipVal = Unsafe.ReadUnaligned<uint>(ip);
+                int bestIdx = -1;
+                int bestLen = 0;
+                int probes = 0;
+                int cur = refIdx;
+                while (cur >= 0 && (ipIdx - cur) <= Lz4Constants.MaxDistance && probes < MaxProbes)
+                {
+                    byte* cand = pSource + cur;
+                    if (Unsafe.ReadUnaligned<uint>(cand) == ipVal)
+                    {
+                        int len = 4 + Lz4MatchFinder.ExtendMatch(ip + 4, cand + 4, matchlimit);
+                        if (len > bestLen)
+                        {
+                            bestLen = len;
+                            bestIdx = cur;
+                            if (len >= 64) break;
+                        }
+                    }
+                    cur = chainTable[cur & 0xFFFF];
+                    probes++;
+                }
+
+                if (bestIdx < 0)
+                {
+                    ip++;
+                    continue;
+                }
+
+                // 1-step lazy match lookahead
+                if (ip + 1 < mflimit && bestLen < 32)
+                {
+                    byte* nextIp = ip + 1;
+                    int nextIdx = (int)(nextIp - pSource);
+                    uint nh = (Unsafe.ReadUnaligned<uint>(nextIp) * Lz4Constants.KnuthFactor) >> 16;
+                    int nextRef = hashTable[nh];
+                    chainTable[nextIdx & 0xFFFF] = nextRef;
+                    hashTable[nh] = nextIdx;
+
+                    uint nextVal = Unsafe.ReadUnaligned<uint>(nextIp);
+                    int nextBestIdx = -1;
+                    int nextBestLen = bestLen + 1;
+                    int nProbes = 0;
+                    int nCur = nextRef;
+                    while (nCur >= 0 && (nextIdx - nCur) <= Lz4Constants.MaxDistance && nProbes < 8)
+                    {
+                        byte* cand = pSource + nCur;
+                        if (Unsafe.ReadUnaligned<uint>(cand) == nextVal)
+                        {
+                            int len = 4 + Lz4MatchFinder.ExtendMatch(nextIp + 4, cand + 4, matchlimit);
+                            if (len > nextBestLen)
+                            {
+                                nextBestLen = len;
+                                nextBestIdx = nCur;
+                                break;
+                            }
+                        }
+                        nCur = chainTable[nCur & 0xFFFF];
+                        nProbes++;
+                    }
+
+                    if (nextBestIdx >= 0)
+                    {
+                        ip = nextIp;
+                        bestIdx = nextBestIdx;
+                        bestLen = nextBestLen;
+                    }
+                }
+
+                byte* match = pSource + bestIdx;
+                int matchLength = bestLen;
+                int litLength = (int)(ip - anchor);
+
+                int litExtBytes = litLength >= 15 ? ((litLength - 15) / 255 + 1) : 0;
+                int matchExtBytes = (matchLength - 4) >= 15 ? ((matchLength - 19) / 255 + 1) : 0;
+                long seqRequired = 1L + litExtBytes + litLength + 2L + matchExtBytes;
+                if (seqRequired > (oend - op))
+                {
+                    throw new ArgumentException("Destination buffer too small for LZ4 compression.", nameof(destination));
+                }
+
+                int tokenL = litLength < 15 ? litLength : 15;
+                int tokenM = (matchLength - 4) < 15 ? (matchLength - 4) : 15;
+                *op++ = (byte)((tokenL << 4) | tokenM);
+
+                if (litLength >= 15)
+                {
+                    int len = litLength - 15;
+                    while (len >= 255) { *op++ = 255; len -= 255; }
+                    *op++ = (byte)len;
+                }
+
+                if (litLength > 0)
+                {
+                    new ReadOnlySpan<byte>(anchor, litLength).CopyTo(new Span<byte>(op, litLength));
+                    op += litLength;
+                }
+
+                BinaryPrimitives.WriteUInt16LittleEndian(new Span<byte>(op, 2), (ushort)(ip - match));
+                op += 2;
+
+                if (matchLength - 4 >= 15)
+                {
+                    int len = (matchLength - 4) - 15;
+                    while (len >= 255) { *op++ = 255; len -= 255; }
+                    *op++ = (byte)len;
+                }
+
+                ip += matchLength;
+                anchor = ip;
+
+                if (ip < mflimit)
+                {
+                    int uIdx = (int)(ip - 2 - pSource);
+                    uint uh = (Unsafe.ReadUnaligned<uint>(ip - 2) * Lz4Constants.KnuthFactor) >> 16;
+                    chainTable[uIdx & 0xFFFF] = hashTable[uh];
+                    hashTable[uh] = uIdx;
+                }
+            }
+
+            int lastLits = (int)(iend - anchor);
+            int extensionBytes = lastLits >= 15 ? ((lastLits - 15) / 255 + 1) : 0;
+            long totalTrailingRequired = 1L + extensionBytes + lastLits;
+            if (totalTrailingRequired > (oend - op))
+            {
+                throw new ArgumentException("Destination buffer too small for LZ4 compression.", nameof(destination));
+            }
+
+            int lastTokenL = lastLits < 15 ? lastLits : 15;
+            *op++ = (byte)(lastTokenL << 4);
+            if (lastLits >= 15)
+            {
+                int len = lastLits - 15;
+                while (len >= 255) { *op++ = 255; len -= 255; }
+                *op++ = (byte)len;
+            }
+            if (lastLits > 0)
+            {
+                new ReadOnlySpan<byte>(anchor, lastLits).CopyTo(new Span<byte>(op, lastLits));
+                op += lastLits;
+            }
+
+            return (int)(op - pDest);
+        }
     }
 }

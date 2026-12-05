@@ -306,29 +306,77 @@ public abstract class FrodoKemEngine : IKeyEncapsulationMechanism, IDisposable
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void SampleN(Span<ushort> samples, ReadOnlySpan<ushort> cdfTable)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static unsafe void SampleN(Span<ushort> samples, ReadOnlySpan<ushort> cdfTable)
     {
         int lenMinusOne = cdfTable.Length - 1;
-        for (int i = 0; i < samples.Length; i++)
-        {
-            ushort raw = samples[i];
-            ushort prnd = (ushort)(raw >> 1);
-            ushort sign = (ushort)(raw & 1);
-            ushort sample = 0;
+        int i = 0;
 
-            for (int j = 0; j < lenMinusOne; j++)
+        fixed (ushort* ps = samples)
+        {
+            if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx512BW && Vector512.IsHardwareAccelerated)
             {
-                sample += (ushort)((ushort)(cdfTable[j] - prnd) >> 15);
+                Vector512<ushort> one = Vector512.Create((ushort)1);
+                for (; i + 32 <= samples.Length; i += 32)
+                {
+                    Vector512<ushort> raw = Vector512.Load(ps + i);
+                    Vector512<ushort> prnd = Vector512.ShiftRightLogical(raw, 1);
+                    Vector512<ushort> sign = raw & one;
+                    Vector512<ushort> sample = Vector512<ushort>.Zero;
+                    for (int j = 0; j < lenMinusOne; j++)
+                    {
+                        Vector512<ushort> diff = Vector512.Create(cdfTable[j]) - prnd;
+                        sample += Vector512.ShiftRightLogical(diff, 15);
+                    }
+                    Vector512<ushort> negSign = Vector512<ushort>.Zero - sign;
+                    ((negSign ^ sample) + sign).Store(ps + i);
+                }
+            }
+            else if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx2 && Vector256.IsHardwareAccelerated)
+            {
+                Vector256<ushort> one = Vector256.Create((ushort)1);
+                for (; i + 16 <= samples.Length; i += 16)
+                {
+                    Vector256<ushort> raw = Vector256.Load(ps + i);
+                    Vector256<ushort> prnd = Vector256.ShiftRightLogical(raw, 1);
+                    Vector256<ushort> sign = raw & one;
+                    Vector256<ushort> sample = Vector256<ushort>.Zero;
+                    for (int j = 0; j < lenMinusOne; j++)
+                    {
+                        Vector256<ushort> diff = Vector256.Create(cdfTable[j]) - prnd;
+                        sample += Vector256.ShiftRightLogical(diff, 15);
+                    }
+                    Vector256<ushort> negSign = Vector256<ushort>.Zero - sign;
+                    ((negSign ^ sample) + sign).Store(ps + i);
+                }
             }
 
-            uint negSign = unchecked((uint)-(int)sign);
-            samples[i] = (ushort)((negSign ^ sample) + sign);
+            for (; i < samples.Length; i++)
+            {
+                ushort raw = ps[i];
+                ushort prnd = (ushort)(raw >> 1);
+                ushort sign = (ushort)(raw & 1);
+                ushort sample = 0;
+
+                for (int j = 0; j < lenMinusOne; j++)
+                {
+                    sample += (ushort)((ushort)(cdfTable[j] - prnd) >> 15);
+                }
+
+                uint negSign = unchecked((uint)-(int)sign);
+                ps[i] = (ushort)((negSign ^ sample) + sign);
+            }
         }
     }
 
     internal static void PackUInt16BigEndian(Span<byte> dst, ReadOnlySpan<ushort> src)
     {
+        if (BitConverter.IsLittleEndian)
+        {
+            BinaryPrimitives.ReverseEndianness(src, MemoryMarshal.Cast<byte, ushort>(dst.Slice(0, src.Length * 2)));
+            return;
+        }
+
         for (int i = 0; i < src.Length; i++)
         {
             BinaryPrimitives.WriteUInt16BigEndian(dst.Slice(i * 2, 2), src[i]);
@@ -337,6 +385,12 @@ public abstract class FrodoKemEngine : IKeyEncapsulationMechanism, IDisposable
 
     internal static void UnpackUInt16BigEndian(Span<ushort> dst, ReadOnlySpan<byte> src)
     {
+        if (BitConverter.IsLittleEndian)
+        {
+            BinaryPrimitives.ReverseEndianness(MemoryMarshal.Cast<byte, ushort>(src.Slice(0, dst.Length * 2)), dst);
+            return;
+        }
+
         for (int i = 0; i < dst.Length; i++)
         {
             dst[i] = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(i * 2, 2));

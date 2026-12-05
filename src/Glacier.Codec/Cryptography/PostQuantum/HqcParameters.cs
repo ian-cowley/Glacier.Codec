@@ -3,7 +3,7 @@ namespace Glacier.Codec.Cryptography.PostQuantum;
 using System;
 
 /// <summary>
-/// Parameter set descriptor for NIST-standardized Hamming Quasi-Cyclic (HQC) KEMs
+/// Parameter set descriptor for HQC Round-4 (2024-02-23 / PQClean) Hamming Quasi-Cyclic KEMs
 /// (HQC-128, HQC-192, and HQC-256).
 /// </summary>
 internal sealed class HqcParameters

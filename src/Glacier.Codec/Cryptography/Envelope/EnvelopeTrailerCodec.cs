@@ -18,6 +18,8 @@ internal static class EnvelopeTrailerCodec
 {
     private static ReadOnlySpan<byte> SignerKeyIdPrefix => "Glacier.Envelope.v1.SignerKeyId"u8;              // 31 B
     private static ReadOnlySpan<byte> ChunkTranscriptPrefix => "Glacier.Envelope.v1.ChunkTranscript"u8;      // 35 B
+    private static ReadOnlySpan<byte> ChunkTranscriptPrefixV2 => "Glacier.Envelope.v2.ChunkTranscript"u8;    // 35 B
+    private static ReadOnlySpan<byte> HeaderDigestPrefixV2 => "Glacier.Envelope.v2.HeaderDigest"u8;          // 32 B
     private static ReadOnlySpan<byte> SignatureTranscriptPrefix => "Glacier.Envelope.v1.SignatureTranscript"u8; // 39 B
     internal static ReadOnlySpan<byte> SignatureContext => "Glacier.Envelope.v1.Sig"u8;                      // 23 B
 
@@ -26,13 +28,17 @@ internal static class EnvelopeTrailerCodec
 
     public static void ValidateSignaturePolicyOnHeader(EnvelopeFlags flags, EnvelopeDecryptionOptions options)
     {
-        const EnvelopeFlags knownMask = EnvelopeFlags.HasSignatureTrailer;
+        const EnvelopeFlags knownMask = EnvelopeFlags.HasSignatureTrailer | EnvelopeFlags.SignatureCoversHeader;
         if ((flags & ~knownMask) != 0)
         {
             throw EnvelopeConstants.CreateAuthException();
         }
 
         bool hasSig = flags.HasFlag(EnvelopeFlags.HasSignatureTrailer);
+        if (flags.HasFlag(EnvelopeFlags.SignatureCoversHeader) && !hasSig)
+        {
+            throw EnvelopeConstants.CreateAuthException();
+        }
         if (!hasSig)
         {
             if (options.ExpectedSigners is not null || options.RequireSignature)
@@ -66,12 +72,94 @@ internal static class EnvelopeTrailerCodec
         hasher.Finalize(signerKeyId32);
     }
 
+    internal static void ComputeHeaderDigest(EnvelopeHeaderCodec.ParsedHeader header, Span<byte> headerDigest32)
+    {
+        using var hasher = new Blake3Hasher();
+        hasher.Append(HeaderDigestPrefixV2);
+        hasher.Append(header.FixedHeader);
+        foreach (EnvelopeHeaderCodec.ParsedSlot slot in header.Slots)
+        {
+            hasher.Append(slot.RawSlotBytes);
+        }
+        hasher.Finalize(headerDigest32);
+    }
+
+    internal static void ComputeHeaderDigest(ReadOnlySpan<byte> headerBytesWithoutMac, Span<byte> headerDigest32)
+    {
+        using var hasher = new Blake3Hasher();
+        hasher.Append(HeaderDigestPrefixV2);
+        hasher.Append(headerBytesWithoutMac);
+        hasher.Finalize(headerDigest32);
+    }
+
     public static Blake3Hasher CreateChunkTranscriptHasher(ReadOnlySpan<byte> headerMac32)
+        => CreateChunkTranscriptHasher(headerMac32, ReadOnlySpan<byte>.Empty);
+
+    public static Blake3Hasher CreateChunkTranscriptHasher(
+        ReadOnlySpan<byte> headerMac32,
+        ReadOnlySpan<byte> headerDigest32)
     {
         var hasher = new Blake3Hasher();
-        hasher.Append(ChunkTranscriptPrefix);
-        hasher.Append(headerMac32);
+        if (!headerDigest32.IsEmpty)
+        {
+            hasher.Append(ChunkTranscriptPrefixV2);
+            hasher.Append(headerDigest32);
+            hasher.Append(headerMac32);
+        }
+        else
+        {
+            hasher.Append(ChunkTranscriptPrefix);
+            hasher.Append(headerMac32);
+        }
         return hasher;
+    }
+
+    public static Blake3Hasher CreateChunkTranscriptHasher(EnvelopeHeaderCodec.ParsedHeader header)
+    {
+        if (header.Flags.HasFlag(EnvelopeFlags.SignatureCoversHeader))
+        {
+            Span<byte> headerDigest = stackalloc byte[32];
+            try
+            {
+                ComputeHeaderDigest(header, headerDigest);
+                return CreateChunkTranscriptHasher(header.HeaderMac, headerDigest);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(headerDigest);
+            }
+        }
+
+        return CreateChunkTranscriptHasher(header.HeaderMac);
+    }
+
+    public static Blake3Hasher CreateChunkTranscriptHasherForWriter(ReadOnlySpan<byte> serializedHeader)
+    {
+        if (serializedHeader.Length < EnvelopeConstants.FixedHeaderSize + EnvelopeConstants.HeaderMacSize)
+        {
+            throw new ArgumentException("Serialized header too small.", nameof(serializedHeader));
+        }
+
+        var flags = (EnvelopeFlags)BinaryPrimitives.ReadUInt16LittleEndian(serializedHeader.Slice(6, 2));
+        if (!flags.HasFlag(EnvelopeFlags.HasSignatureTrailer) || !flags.HasFlag(EnvelopeFlags.SignatureCoversHeader))
+        {
+            throw new InvalidOperationException("Signed writer header must have HasSignatureTrailer | SignatureCoversHeader flags set.");
+        }
+
+        int bodyLen = serializedHeader.Length - EnvelopeConstants.HeaderMacSize;
+        ReadOnlySpan<byte> headerBytesWithoutMac = serializedHeader.Slice(0, bodyLen);
+        ReadOnlySpan<byte> headerMac32 = serializedHeader.Slice(bodyLen, EnvelopeConstants.HeaderMacSize);
+
+        Span<byte> headerDigest = stackalloc byte[32];
+        try
+        {
+            ComputeHeaderDigest(headerBytesWithoutMac, headerDigest);
+            return CreateChunkTranscriptHasher(headerMac32, headerDigest);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(headerDigest);
+        }
     }
 
     public static void AppendChunkToTranscript(
@@ -149,11 +237,14 @@ internal static class EnvelopeTrailerCodec
         BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(off, 4), (uint)sigLen);
         off += 4;
 
-        credentials.Engine.Sign(
-            credentials.SecretKeySpan,
-            signatureTranscript32,
-            destination.Slice(off, sigLen),
-            SignatureContext);
+        using (SecureMemoryLease skLease = credentials.AcquireSecretKeyLease())
+        {
+            credentials.Engine.Sign(
+                skLease.ReadOnlySpan,
+                signatureTranscript32,
+                destination.Slice(off, sigLen),
+                SignatureContext);
+        }
 
         return totalLen;
     }
@@ -298,19 +389,40 @@ internal static class EnvelopeTrailerCodec
         Span<byte> nonce = nonceBuf.Slice(0, nonceLen);
         Span<byte> signatureTranscript = stackalloc byte[32];
 
-        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header.HeaderMac);
+        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header);
         try
         {
             int pOff = 0;
             ulong chunkIndex = 0;
+            bool sawFinal = false;
             while (pOff < trailerOffset)
             {
+                if (trailerOffset - pOff < EnvelopeConstants.ChunkFrameOverhead)
+                {
+                    throw EnvelopeConstants.CreateAuthException();
+                }
+
                 byte flags = payload[pOff];
+                if (flags != 0x00 && flags != 0x01)
+                {
+                    throw EnvelopeConstants.CreateAuthException();
+                }
+
                 bool isFinal = flags == 0x01;
                 uint lenU = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pOff + 1, 4));
+                if ((!isFinal && lenU != (uint)header.ChunkSize) || (isFinal && lenU > (uint)header.ChunkSize))
+                {
+                    throw EnvelopeConstants.CreateAuthException();
+                }
+
                 pOff += 5;
 
                 int len = (int)lenU;
+                if (trailerOffset - pOff < len + EnvelopeConstants.AeadTagSize)
+                {
+                    throw EnvelopeConstants.CreateAuthException();
+                }
+
                 ReadOnlySpan<byte> ct = len == 0 ? ReadOnlySpan<byte>.Empty : payload.Slice(pOff, len);
                 pOff += len;
                 ReadOnlySpan<byte> tag = payload.Slice(pOff, EnvelopeConstants.AeadTagSize);
@@ -322,11 +434,12 @@ internal static class EnvelopeTrailerCodec
                 chunkIndex = checked(chunkIndex + 1);
                 if (isFinal)
                 {
+                    sawFinal = true;
                     break;
                 }
             }
 
-            if (pOff != trailerOffset)
+            if (!sawFinal || pOff != trailerOffset)
             {
                 throw EnvelopeConstants.CreateAuthException();
             }
@@ -353,7 +466,7 @@ internal static class EnvelopeTrailerCodec
         Span<byte> nonce = nonceBuf.Slice(0, nonceLen);
         Span<byte> signatureTranscript = stackalloc byte[32];
 
-        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header.HeaderMac);
+        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header);
         SlabLease ctLease = UnmanagedSlabPool.Shared.Rent(header.ChunkSize);
         try
         {
@@ -410,7 +523,7 @@ internal static class EnvelopeTrailerCodec
         byte[] nonceBuf = new byte[header.AeadAlgorithm == CommittingAeadAlgorithm.XChaCha20Poly1305 ? 24 : 12];
         byte[] signatureTranscript = new byte[32];
 
-        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header.HeaderMac);
+        using Blake3Hasher chunkHasher = CreateChunkTranscriptHasher(header);
         using var ctBuffer = new SecureBuffer(header.ChunkSize);
         try
         {
@@ -518,7 +631,7 @@ internal static class EnvelopeTrailerCodec
         Span<byte> candidateKeyId = stackalloc byte[EnvelopeConstants.KeyIdSize];
         try
         {
-            foreach (EnvelopeVerifierSet.TrustedSigner signer in expectedSigners.Signers)
+            foreach (EnvelopeVerifierSet.TrustedSigner signer in expectedSigners.SnapshotSigners())
             {
                 if (signer.Algorithm != trailerAlg)
                     continue;

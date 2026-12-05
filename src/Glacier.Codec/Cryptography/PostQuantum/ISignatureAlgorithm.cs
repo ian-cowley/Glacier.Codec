@@ -39,7 +39,10 @@ public interface ISignatureAlgorithm
         Span<byte> signature,
         ReadOnlySpan<byte> context = default);
 
-    /// <summary>Verifies <paramref name="signature"/> over <paramref name="message"/> with optional <paramref name="context"/> (&lt;= 255 bytes).</summary>
+    /// <summary>
+    /// Verifies <paramref name="signature"/> over <paramref name="message"/> with optional <paramref name="context"/> (&lt;= 255 bytes).
+    /// Throws <see cref="ArgumentException"/> when <paramref name="context"/> exceeds 255 bytes (matching FIPS 204/205 and .NET BCL).
+    /// </summary>
     bool Verify(
         ReadOnlySpan<byte> publicKey,
         ReadOnlySpan<byte> message,

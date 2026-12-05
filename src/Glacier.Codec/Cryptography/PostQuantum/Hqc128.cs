@@ -4,7 +4,7 @@ using System;
 using System.Security.Cryptography;
 
 /// <summary>
-/// NIST-selected HQC-128 code-based Key Encapsulation Mechanism (NIST Security Level 1).
+/// HQC-128 Round-4 (2024-02-23 / PQClean) code-based Key Encapsulation Mechanism (Security Level 1).
 /// </summary>
 public sealed class Hqc128 : HqcEngine
 {

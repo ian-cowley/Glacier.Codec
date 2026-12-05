@@ -1,7 +1,7 @@
 namespace Glacier.Codec.Cryptography.CommittingAead;
 
 /// <summary>
-/// Inner AEAD cipher wrapped by <see cref="CommittingAeadCipher"/> for CMT-4 key commitment.
+/// Inner AEAD cipher wrapped by <see cref="CommittingAeadCipher"/> for CMT-1 key commitment.
 /// </summary>
 public enum CommittingAeadAlgorithm : byte
 {

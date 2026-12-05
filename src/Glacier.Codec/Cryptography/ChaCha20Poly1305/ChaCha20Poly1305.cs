@@ -42,7 +42,11 @@ public static class ChaCha20Poly1305
         out int bytesWritten,
         ReadOnlySpan<byte> associatedData = default)
     {
-        if (ciphertext.Length < plaintext.Length || tag.Length < ChaCha20Poly1305Cipher.TagSize)
+        if (key.Length != ChaCha20Poly1305Cipher.KeySize ||
+            nonce.Length != ChaCha20Poly1305Cipher.NonceSize ||
+            ciphertext.Length < plaintext.Length ||
+            tag.Length < ChaCha20Poly1305Cipher.TagSize ||
+            (plaintext.Overlaps(ciphertext, out int offset) && offset != 0))
         {
             bytesWritten = 0;
             return false;

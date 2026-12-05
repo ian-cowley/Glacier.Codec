@@ -20,9 +20,13 @@ public struct FseTableEntry
 /// </summary>
 public static class FseDecoder
 {
-    public static readonly FseTableEntry[] PredefinedLiteralLengthsTable;
-    public static readonly FseTableEntry[] PredefinedMatchLengthsTable;
-    public static readonly FseTableEntry[] PredefinedOffsetsTable;
+    private static readonly FseTableEntry[] s_predefinedLiteralLengthsTable;
+    private static readonly FseTableEntry[] s_predefinedMatchLengthsTable;
+    private static readonly FseTableEntry[] s_predefinedOffsetsTable;
+
+    public static ReadOnlySpan<FseTableEntry> PredefinedLiteralLengthsTable => s_predefinedLiteralLengthsTable;
+    public static ReadOnlySpan<FseTableEntry> PredefinedMatchLengthsTable => s_predefinedMatchLengthsTable;
+    public static ReadOnlySpan<FseTableEntry> PredefinedOffsetsTable => s_predefinedOffsetsTable;
 
     // Precomputed O(1) inverse tANS transition maps for Predefined FSE encoding:
     // Indexed by [symbol * tableSize + targetState], packed as: prevState | (nbBits << 8) | (bitsToWrite << 16).
@@ -35,29 +39,29 @@ public static class FseDecoder
 
     static FseDecoder()
     {
-        PredefinedLiteralLengthsTable = new FseTableEntry[64];
+        s_predefinedLiteralLengthsTable = new FseTableEntry[64];
         BuildTable(
             ZstdConstants.PredefinedLiteralLengthsDistribution,
             ZstdConstants.PredefinedLiteralLengthsDistribution.Length - 1,
             6,
-            PredefinedLiteralLengthsTable);
-        BuildEncodeLookup(PredefinedLiteralLengthsTable, 36, 64, out PredefinedLLEncodeMap, out PredefinedLLFirstState);
+            s_predefinedLiteralLengthsTable);
+        BuildEncodeLookup(s_predefinedLiteralLengthsTable, 36, 64, out PredefinedLLEncodeMap, out PredefinedLLFirstState);
 
-        PredefinedMatchLengthsTable = new FseTableEntry[64];
+        s_predefinedMatchLengthsTable = new FseTableEntry[64];
         BuildTable(
             ZstdConstants.PredefinedMatchLengthsDistribution,
             ZstdConstants.PredefinedMatchLengthsDistribution.Length - 1,
             6,
-            PredefinedMatchLengthsTable);
-        BuildEncodeLookup(PredefinedMatchLengthsTable, 53, 64, out PredefinedMLEncodeMap, out PredefinedMLFirstState);
+            s_predefinedMatchLengthsTable);
+        BuildEncodeLookup(s_predefinedMatchLengthsTable, 53, 64, out PredefinedMLEncodeMap, out PredefinedMLFirstState);
 
-        PredefinedOffsetsTable = new FseTableEntry[32];
+        s_predefinedOffsetsTable = new FseTableEntry[32];
         BuildTable(
             ZstdConstants.PredefinedOffsetsDistribution,
             ZstdConstants.PredefinedOffsetsDistribution.Length - 1,
             5,
-            PredefinedOffsetsTable);
-        BuildEncodeLookup(PredefinedOffsetsTable, 29, 32, out PredefinedOFEncodeMap, out PredefinedOFFirstState);
+            s_predefinedOffsetsTable);
+        BuildEncodeLookup(s_predefinedOffsetsTable, 29, 32, out PredefinedOFEncodeMap, out PredefinedOFFirstState);
     }
 
     private static void BuildEncodeLookup(
@@ -220,12 +224,16 @@ public static class FseDecoder
                 do
                 {
                     repeat = reader.ReadBits(2);
-                    for (uint r = 0; r < repeat && s <= maxSymbol; r++)
+                    if (repeat > (uint)(maxSymbol + 1 - s))
+                    {
+                        throw new InvalidDataException("Corrupted FSE table description: zero-run repeats exceed maximum symbol index.");
+                    }
+                    for (uint r = 0; r < repeat; r++)
                     {
                         normalized[s++] = 0;
                     }
                 }
-                while (repeat == 3 && s <= maxSymbol);
+                while (repeat == 3);
             }
         }
 

@@ -6,7 +6,6 @@ using Glacier.Codec.Gpu;
 using Glacier.Codec.Gpu.Drivers;
 using Glacier.Codec.Gpu.Engines;
 using Glacier.Codec.Hashing.Blake3;
-using Vortice.DXGI;
 
 namespace Glacier.Codec.Gpu.Cli;
 
@@ -24,7 +23,8 @@ public readonly record struct CliOptions(
     string Algorithm = "blake3",
     uint DifficultyBits = 16,
     bool PreferD3D12 = false,
-    bool PreferAmd = false);
+    bool PreferAmd = false,
+    bool ForceCuda = false);
 
 public readonly record struct CliParseResult(bool IsSuccess, CliOptions Options, string? ErrorMessage = null);
 
@@ -37,8 +37,8 @@ public static class Program
 
         Commands:
           info                              Print detected CUDA and Direct3D 12 GPU devices
-          search [algo] [bits] [backend]    Run GPU nonce search (algo: blake3|sha256, bits: 0..32, backend: cuda|d3d)
-          bench [amd]                       Run GPU throughput benchmarks (default)
+          search [algo] [bits] [backend]    Run GPU nonce search (algo: blake3|sha256, bits: 0..32, backend: auto|cuda|d3d12|amd)
+          bench [amd]                       Run GPU throughput benchmarks (default; pass 'amd' for D3D12 only)
           bench-amd | amd                   Run Direct3D 12 benchmarks on AMD/DXGI adapter
           help | --help | -h                Show this help message
         """;
@@ -123,8 +123,29 @@ public static class Program
                     }
                 }
 
-                bool useD3D = args.Length > 3 && args[3].Contains("d3d", StringComparison.OrdinalIgnoreCase);
-                return new CliParseResult(true, new CliOptions(CliCommand.Search, algo, diffBits, useD3D));
+                bool useD3D = false;
+                bool forceCuda = false;
+                if (args.Length > 3)
+                {
+                    string backend = args[3].ToLowerInvariant();
+                    switch (backend)
+                    {
+                        case "auto":
+                            break;
+                        case "cuda":
+                            forceCuda = true;
+                            break;
+                        case "d3d":
+                        case "d3d12":
+                        case "amd":
+                        case "radeon":
+                            useD3D = true;
+                            break;
+                        default:
+                            return new CliParseResult(false, default, $"Unsupported backend '{args[3]}'. Expected 'auto', 'cuda', 'd3d12', or 'amd'.");
+                    }
+                }
+                return new CliParseResult(true, new CliOptions(CliCommand.Search, algo, diffBits, useD3D, ForceCuda: forceCuda));
 
             default:
                 return new CliParseResult(false, default, $"Unknown command '{args[0]}'. Use --help for usage.");
@@ -166,15 +187,15 @@ public static class Program
                 return 0;
 
             case CliCommand.Search:
+                if (parsed.Options.ForceCuda)
+                {
+                    return RunCudaNonceSearch(parsed.Options.Algorithm, parsed.Options.DifficultyBits);
+                }
                 if (parsed.Options.PreferD3D12 || !CuDriver.IsAvailable || GpuDevice.GetDeviceCount() == 0)
                 {
-                    RunD3D12NonceSearch(parsed.Options.Algorithm, parsed.Options.DifficultyBits);
+                    return RunD3D12NonceSearch(parsed.Options.Algorithm, parsed.Options.DifficultyBits);
                 }
-                else
-                {
-                    RunCudaNonceSearch(parsed.Options.Algorithm, parsed.Options.DifficultyBits);
-                }
-                return 0;
+                return RunCudaNonceSearch(parsed.Options.Algorithm, parsed.Options.DifficultyBits);
 
             case CliCommand.BenchAmd:
                 PrintD3D12Info();
@@ -184,6 +205,14 @@ public static class Program
 
             case CliCommand.Bench:
             default:
+                if (parsed.Options.PreferAmd)
+                {
+                    PrintD3D12Info();
+                    RunD3D12Benchmark("blake3");
+                    RunD3D12Benchmark("sha256");
+                    return 0;
+                }
+
                 PrintAllDeviceInfo();
                 if (CuDriver.IsAvailable && GpuDevice.GetDeviceCount() > 0)
                 {
@@ -228,28 +257,20 @@ public static class Program
 
         try
         {
-            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory4>();
+            D3D12AdapterInfo[] adapters = GpuD3D12Engine.EnumerateAdapters();
             Console.ForegroundColor = ConsoleColor.Magenta;
             Console.WriteLine("[Direct3D 12 Compute Subsystem (AMD Radeon / Intel / NVIDIA)]:");
             Console.ResetColor();
 
-            for (uint i = 0; factory.EnumAdapters1(i, out IDXGIAdapter1 a).Success; i++)
+            foreach (var adapter in adapters)
             {
-                var desc = a.Description1;
-                string name = desc.Description;
-                if ((desc.Flags & AdapterFlags.Software) != 0 || name.Contains("Basic Render", StringComparison.OrdinalIgnoreCase))
-                {
-                    a.Dispose();
-                    continue;
-                }
+                if (adapter.IsSoftware) continue;
 
-                double vramGb = desc.DedicatedVideoMemory / (1024.0 * 1024.0 * 1024.0);
-                double sharedGb = desc.SharedSystemMemory / (1024.0 * 1024.0 * 1024.0);
-                bool isAmd = name.Contains("Radeon", StringComparison.OrdinalIgnoreCase) || desc.VendorId == 0x1002;
-                string tag = isAmd ? "[AMD RDNA iGPU/dGPU]" : "[Discrete GPU]";
+                double vramGb = adapter.DedicatedVideoMemory / (1024.0 * 1024.0 * 1024.0);
+                double sharedGb = adapter.SharedSystemMemory / (1024.0 * 1024.0 * 1024.0);
+                string tag = adapter.IsAmdRadeon ? "[AMD RDNA iGPU/dGPU]" : "[Discrete GPU]";
 
-                Console.WriteLine($"  D3D12 #{i}: {name} {tag} | Dedicated VRAM: {vramGb:F2} GB | Shared UMA RAM: {sharedGb:F2} GB");
-                a.Dispose();
+                Console.WriteLine($"  D3D12 #{adapter.Index}: {adapter.Description} {tag} | Dedicated VRAM: {vramGb:F2} GB | Shared UMA RAM: {sharedGb:F2} GB");
             }
             Console.WriteLine();
         }
@@ -352,148 +373,182 @@ public static class Program
         }
     }
 
-    private static void RunCudaNonceSearch(string algo, uint difficultyBits)
+    private static int RunCudaNonceSearch(string algo, uint difficultyBits)
     {
-        using var dev = GpuDevice.Create(0);
-        byte[] template = new byte[64];
-        Random.Shared.NextBytes(template.AsSpan(0, 60));
-
-        uint mask = ComputeDifficultyMask(difficultyBits, algo);
-
-        Console.ForegroundColor = ConsoleColor.Magenta;
-        Console.WriteLine($"[CUDA Miner] Starting GPU Nonce Miner ({algo.ToUpperInvariant()}) on {dev.DeviceName}...");
-        Console.WriteLine($"Difficulty: Leading {difficultyBits} bits must be 0 (Mask: 0x{mask:X8})");
-        Console.ResetColor();
-
-        uint chunkSize = 10_000_000;
-        uint baseNonce = 0;
-        ulong totalEvaluated = 0;
-        int totalFound = 0;
-
-        var overallSw = Stopwatch.StartNew();
-        if (algo == "blake3")
+        GpuDevice dev;
+        try
         {
-            using var engine = new GpuBlake3Engine(dev);
-            Span<byte> hash = stackalloc byte[32];
-            for (int round = 1; round <= 3; round++)
+            dev = GpuDevice.Create(0);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[CUDA Miner Unavailable]: {ex.Message}");
+            return 1;
+        }
+
+        using (dev)
+        {
+            byte[] template = new byte[64];
+            Random.Shared.NextBytes(template.AsSpan(0, 60));
+
+            uint mask = ComputeDifficultyMask(difficultyBits, algo);
+
+            Console.ForegroundColor = ConsoleColor.Magenta;
+            Console.WriteLine($"[CUDA Miner] Starting GPU Nonce Miner ({algo.ToUpperInvariant()}) on {dev.DeviceName}...");
+            Console.WriteLine($"Difficulty: Leading {difficultyBits} bits must be 0 (Mask: 0x{mask:X8})");
+            Console.ResetColor();
+
+            uint chunkSize = 10_000_000;
+            uint baseNonce = 0;
+            ulong totalEvaluated = 0;
+            int totalFound = 0;
+
+            var overallSw = Stopwatch.StartNew();
+            if (algo == "blake3")
             {
-                var sw = Stopwatch.StartNew();
-                uint[] matches = engine.SearchNonce(template, baseNonce, mask, chunkSize, maxResults: 16);
-                sw.Stop();
-                totalEvaluated += chunkSize;
-                baseNonce += chunkSize;
-                double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
-                Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
-                foreach (var nonce in matches)
+                using var engine = new GpuBlake3Engine(dev);
+                Span<byte> hash = stackalloc byte[32];
+                for (int round = 1; round <= 3; round++)
                 {
-                    totalFound++;
-                    byte[] block = (byte[])template.Clone();
-                    BitConverter.TryWriteBytes(block.AsSpan(60, 4), nonce);
-                    Blake3Hasher.Hash(block, hash);
-                    if (!HasLeadingZeroBits(hash, difficultyBits))
+                    var sw = Stopwatch.StartNew();
+                    uint[] matches = engine.SearchNonce(template, baseNonce, mask, chunkSize, maxResults: 16);
+                    sw.Stop();
+                    totalEvaluated += chunkSize;
+                    baseNonce += chunkSize;
+                    double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
+                    Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
+                    foreach (var nonce in matches)
                     {
-                        throw new InvalidOperationException(
-                            $"CUDA BLAKE3 candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
+                        totalFound++;
+                        byte[] block = (byte[])template.Clone();
+                        BinaryPrimitives.WriteUInt32LittleEndian(block.AsSpan(60, 4), nonce);
+                        Blake3Hasher.Hash(block, hash);
+                        if (!HasLeadingZeroBits(hash, difficultyBits))
+                        {
+                            throw new InvalidOperationException(
+                                $"CUDA BLAKE3 candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
+                        }
+                        Console.ForegroundColor = ConsoleColor.Green;
+                        Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
+                        Console.ResetColor();
                     }
-                    Console.ForegroundColor = ConsoleColor.Green;
-                    Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
-                    Console.ResetColor();
                 }
             }
-        }
-        else
-        {
-            using var engine = new GpuSha256Engine(dev);
-            Span<byte> hash = stackalloc byte[32];
-            for (int round = 1; round <= 3; round++)
+            else
             {
-                var sw = Stopwatch.StartNew();
-                uint[] matches = engine.SearchNonce(template, baseNonce, mask, chunkSize, maxResults: 16);
-                sw.Stop();
-                totalEvaluated += chunkSize;
-                baseNonce += chunkSize;
-                double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
-                Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
-                foreach (var nonce in matches)
+                using var engine = new GpuSha256Engine(dev);
+                Span<byte> hash = stackalloc byte[32];
+                for (int round = 1; round <= 3; round++)
                 {
-                    totalFound++;
-                    byte[] block = (byte[])template.Clone();
-                    BitConverter.TryWriteBytes(block.AsSpan(60, 4), nonce);
-                    SHA256.HashData(block, hash);
-                    if (!HasLeadingZeroBits(hash, difficultyBits))
+                    var sw = Stopwatch.StartNew();
+                    uint[] matches = engine.SearchNonce(template, baseNonce, mask, chunkSize, maxResults: 16);
+                    sw.Stop();
+                    totalEvaluated += chunkSize;
+                    baseNonce += chunkSize;
+                    double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
+                    Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
+                    foreach (var nonce in matches)
                     {
-                        throw new InvalidOperationException(
-                            $"CUDA SHA-256 candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
+                        totalFound++;
+                        byte[] block = (byte[])template.Clone();
+                        BinaryPrimitives.WriteUInt32LittleEndian(block.AsSpan(60, 4), nonce);
+                        SHA256.HashData(block, hash);
+                        if (!HasLeadingZeroBits(hash, difficultyBits))
+                        {
+                            throw new InvalidOperationException(
+                                $"CUDA SHA-256 candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
+                        }
+                        Console.ForegroundColor = ConsoleColor.Green;
+                        Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
+                        Console.ResetColor();
                     }
-                    Console.ForegroundColor = ConsoleColor.Green;
-                    Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
-                    Console.ResetColor();
                 }
             }
+            overallSw.Stop();
+            double avgRate = (totalEvaluated / overallSw.Elapsed.TotalSeconds) / 1_000_000.0;
+            Console.WriteLine($"\n[Summary] Evaluated {totalEvaluated:N0} nonces in {overallSw.Elapsed.TotalSeconds:F2}s ({avgRate:F2} MH/s) | Total Solved: {totalFound}\n");
+            return 0;
         }
-        overallSw.Stop();
-        double avgRate = (totalEvaluated / overallSw.Elapsed.TotalSeconds) / 1_000_000.0;
-        Console.WriteLine($"\n[Summary] Evaluated {totalEvaluated:N0} nonces in {overallSw.Elapsed.TotalSeconds:F2}s ({avgRate:F2} MH/s) | Total Solved: {totalFound}\n");
     }
 
-    private static void RunD3D12NonceSearch(string algo, uint difficultyBits)
+    private static int RunD3D12NonceSearch(string algo, uint difficultyBits)
     {
-        using var engine = new GpuD3D12Engine();
-        byte[] template = new byte[64];
-        Random.Shared.NextBytes(template.AsSpan(0, 60));
-
-        uint mask = ComputeDifficultyMask(difficultyBits, algo);
-
-        Console.ForegroundColor = ConsoleColor.Magenta;
-        Console.WriteLine($"[Direct3D 12 Miner] Starting GPU Nonce Miner ({algo.ToUpperInvariant()}) on {engine.AdapterName}...");
-        Console.WriteLine($"Difficulty: Leading {difficultyBits} bits must be 0 (Mask: 0x{mask:X8})");
-        Console.ResetColor();
-
-        uint chunkSize = 5_000_000;
-        uint baseNonce = 0;
-        ulong totalEvaluated = 0;
-        int totalFound = 0;
-
-        var overallSw = Stopwatch.StartNew();
-        Span<byte> hash = stackalloc byte[32];
-
-        for (int round = 1; round <= 3; round++)
+        if (!OperatingSystem.IsWindows())
         {
-            var sw = Stopwatch.StartNew();
-            uint[] matches = algo == "blake3"
-                ? engine.SearchNonceBlake3(template, baseNonce, mask, chunkSize, maxResults: 16)
-                : engine.SearchNonceSha256(template, baseNonce, mask, chunkSize, maxResults: 16);
-            sw.Stop();
-
-            totalEvaluated += chunkSize;
-            baseNonce += chunkSize;
-
-            double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
-            Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
-
-            foreach (var nonce in matches)
-            {
-                totalFound++;
-                byte[] block = (byte[])template.Clone();
-                BitConverter.TryWriteBytes(block.AsSpan(60, 4), nonce);
-
-                if (algo == "blake3") Blake3Hasher.Hash(block, hash);
-                else SHA256.HashData(block, hash);
-
-                if (!HasLeadingZeroBits(hash, difficultyBits))
-                {
-                    throw new InvalidOperationException(
-                        $"D3D12 {algo.ToUpperInvariant()} candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
-                }
-
-                Console.ForegroundColor = ConsoleColor.Green;
-                Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
-                Console.ResetColor();
-            }
+            Console.Error.WriteLine("[Direct3D 12 Miner] Direct3D 12 compute is only supported on Windows.");
+            return 1;
         }
 
-        overallSw.Stop();
-        double avgRate = (totalEvaluated / overallSw.Elapsed.TotalSeconds) / 1_000_000.0;
-        Console.WriteLine($"\n[Summary] Evaluated {totalEvaluated:N0} nonces in {overallSw.Elapsed.TotalSeconds:F2}s ({avgRate:F2} MH/s) | Total Solved: {totalFound}\n");
+        GpuD3D12Engine engine;
+        try
+        {
+            engine = new GpuD3D12Engine();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Direct3D 12 Miner Unavailable]: {ex.Message}");
+            return 1;
+        }
+
+        using (engine)
+        {
+            byte[] template = new byte[64];
+            Random.Shared.NextBytes(template.AsSpan(0, 60));
+
+            uint mask = ComputeDifficultyMask(difficultyBits, algo);
+
+            Console.ForegroundColor = ConsoleColor.Magenta;
+            Console.WriteLine($"[Direct3D 12 Miner] Starting GPU Nonce Miner ({algo.ToUpperInvariant()}) on {engine.AdapterName}...");
+            Console.WriteLine($"Difficulty: Leading {difficultyBits} bits must be 0 (Mask: 0x{mask:X8})");
+            Console.ResetColor();
+
+            uint chunkSize = 5_000_000;
+            uint baseNonce = 0;
+            ulong totalEvaluated = 0;
+            int totalFound = 0;
+
+            var overallSw = Stopwatch.StartNew();
+            Span<byte> hash = stackalloc byte[32];
+
+            for (int round = 1; round <= 3; round++)
+            {
+                var sw = Stopwatch.StartNew();
+                uint[] matches = algo == "blake3"
+                    ? engine.SearchNonceBlake3(template, baseNonce, mask, chunkSize, maxResults: 16)
+                    : engine.SearchNonceSha256(template, baseNonce, mask, chunkSize, maxResults: 16);
+                sw.Stop();
+
+                totalEvaluated += chunkSize;
+                baseNonce += chunkSize;
+
+                double rateMh = (chunkSize / sw.Elapsed.TotalSeconds) / 1_000_000.0;
+                Console.WriteLine($"[Round {round}] Tested {chunkSize:N0} nonces in {sw.ElapsedMilliseconds} ms ({rateMh:F2} MH/s) | Matches: {matches.Length}");
+
+                foreach (var nonce in matches)
+                {
+                    totalFound++;
+                    byte[] block = (byte[])template.Clone();
+                    BinaryPrimitives.WriteUInt32LittleEndian(block.AsSpan(60, 4), nonce);
+
+                    if (algo == "blake3") Blake3Hasher.Hash(block, hash);
+                    else SHA256.HashData(block, hash);
+
+                    if (!HasLeadingZeroBits(hash, difficultyBits))
+                    {
+                        throw new InvalidOperationException(
+                            $"D3D12 {algo.ToUpperInvariant()} candidate nonce 0x{nonce:X8} failed CPU verification for {difficultyBits} leading zero bits: {Convert.ToHexString(hash)}");
+                    }
+
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.WriteLine($"  >>> MATCH: 0x{nonce:X8} | Hash: {Convert.ToHexString(hash)}");
+                    Console.ResetColor();
+                }
+            }
+
+            overallSw.Stop();
+            double avgRate = (totalEvaluated / overallSw.Elapsed.TotalSeconds) / 1_000_000.0;
+            Console.WriteLine($"\n[Summary] Evaluated {totalEvaluated:N0} nonces in {overallSw.Elapsed.TotalSeconds:F2}s ({avgRate:F2} MH/s) | Total Solved: {totalFound}\n");
+            return 0;
+        }
     }
 }

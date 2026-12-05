@@ -13,9 +13,13 @@ using System.Threading;
 /// </summary>
 public sealed unsafe class SecureMemory : IDisposable
 {
+    private const int DisposedFlag = unchecked((int)0x8000_0000);
+    private const int CountMask = 0x7FFF_FFFF;
+
     private void* _pointer;
     private readonly int _length;
-    private int _disposed;
+    private int _state;
+    private int _freed;
 
     /// <summary>
     /// Allocates unmanaged zeroed memory for cryptographic key material.
@@ -66,7 +70,7 @@ public sealed unsafe class SecureMemory : IDisposable
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            ObjectDisposedException.ThrowIf((Volatile.Read(ref _state) & DisposedFlag) != 0, this);
             if (_length == 0 || _pointer == null)
             {
                 return Span<byte>.Empty;
@@ -89,7 +93,7 @@ public sealed unsafe class SecureMemory : IDisposable
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            ObjectDisposedException.ThrowIf((Volatile.Read(ref _state) & DisposedFlag) != 0, this);
             return _pointer;
         }
     }
@@ -98,43 +102,178 @@ public sealed unsafe class SecureMemory : IDisposable
     public int Length => _length;
 
     /// <summary>
+    /// Acquires a stack-only reference-counted lease preventing GC finalization and concurrent
+    /// <see cref="Dispose"/> from freeing unmanaged memory until the lease is disposed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal SecureMemoryLease AcquireLease()
+    {
+        int cur = Volatile.Read(ref _state);
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf((cur & DisposedFlag) != 0, this);
+            int count = cur & CountMask;
+            if (count == CountMask)
+            {
+                throw new InvalidOperationException("SecureMemory active lease count overflow.");
+            }
+
+            int updated = (cur & DisposedFlag) | (count + 1);
+            int prev = Interlocked.CompareExchange(ref _state, updated, cur);
+            if (prev == cur)
+            {
+                return new SecureMemoryLease(this);
+            }
+            cur = prev;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void ReleaseLease()
+    {
+        int after = Interlocked.Decrement(ref _state);
+        if (after == DisposedFlag)
+        {
+            FreeAndZeroCore();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AcquirePin()
+    {
+        int cur = Volatile.Read(ref _state);
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf((cur & DisposedFlag) != 0, this);
+            int count = cur & CountMask;
+            if (count == CountMask)
+            {
+                throw new InvalidOperationException("SecureMemory active pin count overflow.");
+            }
+
+            int updated = (cur & DisposedFlag) | (count + 1);
+            int prev = Interlocked.CompareExchange(ref _state, updated, cur);
+            if (prev == cur)
+            {
+                return;
+            }
+            cur = prev;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void ReleasePin() => ReleaseLease();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Span<byte> GetSpanUnchecked()
+        => _length == 0 || _pointer == null ? Span<byte>.Empty : new Span<byte>(_pointer, _length);
+
+    /// <summary>
     /// Performs a constant-time comparison against an expected key or tag to prevent timing side channels.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ConstantTimeEquals(ReadOnlySpan<byte> other)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        return CryptographicOperations.FixedTimeEquals(Span, other);
+        using SecureMemoryLease lease = AcquireLease();
+        return CryptographicOperations.FixedTimeEquals(lease.ReadOnlySpan, other);
     }
 
     /// <summary>
-    /// Scrubs unmanaged memory via <see cref="CryptographicOperations.ZeroMemory"/> and frees memory.
+    /// Scrubs unmanaged memory via <see cref="CryptographicOperations.ZeroMemory"/> and frees memory
+    /// once all active leases finish.
     /// </summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        int cur = Volatile.Read(ref _state);
+        while ((cur & DisposedFlag) == 0)
         {
-            if (_pointer != null)
+            int next = cur | DisposedFlag;
+            int prev = Interlocked.CompareExchange(ref _state, next, cur);
+            if (prev == cur)
             {
-                nuint allocSize = ((nuint)_length + 63) & ~(nuint)63;
-                byte* ptr = (byte*)_pointer;
-                while (allocSize > 0)
+                GC.SuppressFinalize(this);
+                if ((prev & CountMask) == 0)
                 {
-                    int chunk = allocSize > (nuint)int.MaxValue ? int.MaxValue : (int)allocSize;
-                    CryptographicOperations.ZeroMemory(new Span<byte>(ptr, chunk));
-                    ptr += chunk;
-                    allocSize -= (nuint)chunk;
+                    FreeAndZeroCore();
                 }
-                NativeMemory.AlignedFree(_pointer);
-                _pointer = null;
+                return;
             }
+            cur = prev;
+        }
+    }
 
-            GC.SuppressFinalize(this);
+    private void FreeAndZeroCore()
+    {
+        if (Interlocked.Exchange(ref _freed, 1) == 0 && _pointer != null)
+        {
+            nuint allocSize = ((nuint)_length + 63) & ~(nuint)63;
+            byte* ptr = (byte*)_pointer;
+            while (allocSize > 0)
+            {
+                int chunk = allocSize > (nuint)int.MaxValue ? int.MaxValue : (int)allocSize;
+                CryptographicOperations.ZeroMemory(new Span<byte>(ptr, chunk));
+                ptr += chunk;
+                allocSize -= (nuint)chunk;
+            }
+            NativeMemory.AlignedFree(_pointer);
+            _pointer = null;
         }
     }
 
     ~SecureMemory()
     {
-        Dispose();
+        int cur = Volatile.Read(ref _state);
+        if ((cur & DisposedFlag) == 0)
+        {
+            int prev = Interlocked.CompareExchange(ref _state, cur | DisposedFlag, cur);
+            if (prev == cur && (prev & CountMask) == 0)
+            {
+                FreeAndZeroCore();
+                return;
+            }
+        }
+        if ((Volatile.Read(ref _state) & CountMask) == 0)
+        {
+            FreeAndZeroCore();
+        }
+    }
+}
+
+/// <summary>
+/// Stack-only reference-counted lease pinning a <see cref="SecureMemory"/> instance alive across an operation.
+/// </summary>
+internal ref struct SecureMemoryLease
+{
+    private SecureMemory? _owner;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal SecureMemoryLease(SecureMemory owner) => _owner = owner;
+
+    public Span<byte> Span
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            SecureMemory? owner = _owner;
+            ObjectDisposedException.ThrowIf(owner is null, nameof(SecureMemoryLease));
+            return owner.GetSpanUnchecked();
+        }
+    }
+
+    public ReadOnlySpan<byte> ReadOnlySpan
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Span;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Dispose()
+    {
+        SecureMemory? owner = _owner;
+        if (owner is not null)
+        {
+            _owner = null;
+            owner.ReleaseLease();
+        }
     }
 }

@@ -12,7 +12,38 @@ using System.Runtime.Intrinsics.X86;
 /// </summary>
 internal static unsafe class Blake3KernelAvx2
 {
-    public static bool IsSupported => Avx2.IsSupported;
+    public static bool IsSupported => Avx2.IsSupported && BitConverter.IsLittleEndian;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose8x8(Span<Vector256<uint>> rows)
+    {
+        Vector256<uint> u0 = Avx2.UnpackLow(rows[0], rows[1]);
+        Vector256<uint> u1 = Avx2.UnpackHigh(rows[0], rows[1]);
+        Vector256<uint> u2 = Avx2.UnpackLow(rows[2], rows[3]);
+        Vector256<uint> u3 = Avx2.UnpackHigh(rows[2], rows[3]);
+        Vector256<uint> u4 = Avx2.UnpackLow(rows[4], rows[5]);
+        Vector256<uint> u5 = Avx2.UnpackHigh(rows[4], rows[5]);
+        Vector256<uint> u6 = Avx2.UnpackLow(rows[6], rows[7]);
+        Vector256<uint> u7 = Avx2.UnpackHigh(rows[6], rows[7]);
+
+        Vector256<uint> q0 = Avx2.UnpackLow(u0.AsUInt64(), u2.AsUInt64()).AsUInt32();
+        Vector256<uint> q1 = Avx2.UnpackHigh(u0.AsUInt64(), u2.AsUInt64()).AsUInt32();
+        Vector256<uint> q2 = Avx2.UnpackLow(u1.AsUInt64(), u3.AsUInt64()).AsUInt32();
+        Vector256<uint> q3 = Avx2.UnpackHigh(u1.AsUInt64(), u3.AsUInt64()).AsUInt32();
+        Vector256<uint> q4 = Avx2.UnpackLow(u4.AsUInt64(), u6.AsUInt64()).AsUInt32();
+        Vector256<uint> q5 = Avx2.UnpackHigh(u4.AsUInt64(), u6.AsUInt64()).AsUInt32();
+        Vector256<uint> q6 = Avx2.UnpackLow(u5.AsUInt64(), u7.AsUInt64()).AsUInt32();
+        Vector256<uint> q7 = Avx2.UnpackHigh(u5.AsUInt64(), u7.AsUInt64()).AsUInt32();
+
+        rows[0] = Avx2.Permute2x128(q0, q4, 0x20);
+        rows[1] = Avx2.Permute2x128(q1, q5, 0x20);
+        rows[2] = Avx2.Permute2x128(q2, q6, 0x20);
+        rows[3] = Avx2.Permute2x128(q3, q7, 0x20);
+        rows[4] = Avx2.Permute2x128(q0, q4, 0x31);
+        rows[5] = Avx2.Permute2x128(q1, q5, 0x31);
+        rows[6] = Avx2.Permute2x128(q2, q6, 0x31);
+        rows[7] = Avx2.Permute2x128(q3, q7, 0x31);
+    }
 
     private static readonly Vector256<byte> Rot16Mask = Vector256.Create(
         (byte)2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
@@ -198,19 +229,14 @@ internal static unsafe class Blake3KernelAvx2
             v[14] = blockLen64;
             v[15] = Vector256.Create(blockFlags);
 
-            uint* p0 = (uint*)(chunksBase + (0 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p1 = (uint*)(chunksBase + (1 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p2 = (uint*)(chunksBase + (2 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p3 = (uint*)(chunksBase + (3 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p4 = (uint*)(chunksBase + (4 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p5 = (uint*)(chunksBase + (5 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p6 = (uint*)(chunksBase + (6 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p7 = (uint*)(chunksBase + (7 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-
-            for (int w = 0; w < 16; w++)
+            for (int c = 0; c < 8; c++)
             {
-                m[w] = Vector256.Create(p0[w], p1[w], p2[w], p3[w], p4[w], p5[w], p6[w], p7[w]);
+                byte* blockPtr = chunksBase + (c * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize);
+                m[c]     = Vector256.Load((uint*)blockPtr);
+                m[8 + c] = Vector256.Load((uint*)(blockPtr + 32));
             }
+            Transpose8x8(m.Slice(0, 8));
+            Transpose8x8(m.Slice(8, 8));
 
             ExecuteRounds_Avx2(v, m);
 
@@ -220,14 +246,11 @@ internal static unsafe class Blake3KernelAvx2
             }
         }
 
-        // Store 8 32-byte chaining values
+        // Store 8 32-byte chaining values via 8x8 transpose
+        Transpose8x8(cv);
         for (int c = 0; c < 8; c++)
         {
-            uint* dst = (uint*)(outCvs + (c * 32));
-            for (int i = 0; i < 8; i++)
-            {
-                dst[i] = cv[i].GetElement(c);
-            }
+            cv[c].Store((uint*)(outCvs + (c * 32)));
         }
     }
 
@@ -252,20 +275,15 @@ internal static unsafe class Blake3KernelAvx2
         v[14] = Vector256.Create(64u); // blockLen = 64
         v[15] = Vector256.Create(flags);
 
-        // Load message words across 8 parent blocks
-        uint* p0 = (uint*)(parentBlocksBase + (0 * 64));
-        uint* p1 = (uint*)(parentBlocksBase + (1 * 64));
-        uint* p2 = (uint*)(parentBlocksBase + (2 * 64));
-        uint* p3 = (uint*)(parentBlocksBase + (3 * 64));
-        uint* p4 = (uint*)(parentBlocksBase + (4 * 64));
-        uint* p5 = (uint*)(parentBlocksBase + (5 * 64));
-        uint* p6 = (uint*)(parentBlocksBase + (6 * 64));
-        uint* p7 = (uint*)(parentBlocksBase + (7 * 64));
-
-        for (int w = 0; w < 16; w++)
+        // Load message words across 8 parent blocks and transpose 8x8
+        for (int c = 0; c < 8; c++)
         {
-            m[w] = Vector256.Create(p0[w], p1[w], p2[w], p3[w], p4[w], p5[w], p6[w], p7[w]);
+            byte* blockPtr = parentBlocksBase + (c * 64);
+            m[c]     = Vector256.Load((uint*)blockPtr);
+            m[8 + c] = Vector256.Load((uint*)(blockPtr + 32));
         }
+        Transpose8x8(m.Slice(0, 8));
+        Transpose8x8(m.Slice(8, 8));
 
         ExecuteRounds_Avx2(v, m);
 
@@ -274,11 +292,10 @@ internal static unsafe class Blake3KernelAvx2
             cv[i] = v[i] ^ v[i + 8];
 
         // Store 8 32-byte parent chaining values
+        Transpose8x8(cv);
         for (int c = 0; c < 8; c++)
         {
-            uint* dst = (uint*)(outCvs + (c * 32));
-            for (int i = 0; i < 8; i++)
-                dst[i] = cv[i].GetElement(c);
+            cv[c].Store((uint*)(outCvs + (c * 32)));
         }
     }
 }

@@ -27,17 +27,24 @@ public readonly struct SignatureKeyPair : IDisposable
     public int SignatureSizeInBytes => _engine.SignatureSizeInBytes;
 
     public void Sign(ReadOnlySpan<byte> message, Span<byte> signature, ReadOnlySpan<byte> context = default)
-        => _engine.Sign(_secretKey.ReadOnlySpan, message, signature, context);
+    {
+        using SecureMemoryLease lease = _secretKey.AcquireLease();
+        _engine.Sign(lease.ReadOnlySpan, message, signature, context);
+    }
 
     public byte[] Sign(ReadOnlySpan<byte> message, ReadOnlySpan<byte> context = default)
     {
         byte[] sig = new byte[_engine.SignatureSizeInBytes];
-        _engine.Sign(_secretKey.ReadOnlySpan, message, sig, context);
+        using SecureMemoryLease lease = _secretKey.AcquireLease();
+        _engine.Sign(lease.ReadOnlySpan, message, sig, context);
         return sig;
     }
 
     public void SignDeterministic(ReadOnlySpan<byte> message, Span<byte> signature, ReadOnlySpan<byte> context = default)
-        => _engine.SignDeterministic(_secretKey.ReadOnlySpan, message, signature, context);
+    {
+        using SecureMemoryLease lease = _secretKey.AcquireLease();
+        _engine.SignDeterministic(lease.ReadOnlySpan, message, signature, context);
+    }
 
     public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context = default)
         => _engine.Verify(_publicKey, message, signature, context);

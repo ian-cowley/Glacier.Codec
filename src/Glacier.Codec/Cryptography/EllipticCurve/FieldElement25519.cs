@@ -3,6 +3,8 @@ namespace Glacier.Codec.Cryptography.EllipticCurve;
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 /// <summary>
 /// Constant-time GF(2^255 - 19) field arithmetic using 5x51-bit unsigned limbs.
@@ -51,32 +53,39 @@ internal struct FieldElement25519
     public readonly void ToBytes(Span<byte> destination)
     {
         FieldElement25519 t = this;
-        t.CarryReduce();
+        try
+        {
+            t.CarryReduce();
 
-        // Branchless canonical reduction mod p = 2^255 - 19:
-        // q = 1 iff v >= 2^255 - 19 (i.e. v + 19 >= 2^255), else 0.
-        ulong q = (t.H0 + 19UL) >> 51;
-        q = (t.H1 + q) >> 51;
-        q = (t.H2 + q) >> 51;
-        q = (t.H3 + q) >> 51;
-        q = (t.H4 + q) >> 51;
+            // Branchless canonical reduction mod p = 2^255 - 19:
+            // q = 1 iff v >= 2^255 - 19 (i.e. v + 19 >= 2^255), else 0.
+            ulong q = (t.H0 + 19UL) >> 51;
+            q = (t.H1 + q) >> 51;
+            q = (t.H2 + q) >> 51;
+            q = (t.H3 + q) >> 51;
+            q = (t.H4 + q) >> 51;
 
-        t.H0 += 19UL * q;
-        ulong c = t.H0 >> 51; t.H0 &= Mask51;
-        t.H1 += c; c = t.H1 >> 51; t.H1 &= Mask51;
-        t.H2 += c; c = t.H2 >> 51; t.H2 &= Mask51;
-        t.H3 += c; c = t.H3 >> 51; t.H3 &= Mask51;
-        t.H4 += c; t.H4 &= Mask51;
+            t.H0 += 19UL * q;
+            ulong c = t.H0 >> 51; t.H0 &= Mask51;
+            t.H1 += c; c = t.H1 >> 51; t.H1 &= Mask51;
+            t.H2 += c; c = t.H2 >> 51; t.H2 &= Mask51;
+            t.H3 += c; c = t.H3 >> 51; t.H3 &= Mask51;
+            t.H4 += c; t.H4 &= Mask51;
 
-        ulong w0 = t.H0 | (t.H1 << 51);
-        ulong w1 = (t.H1 >> 13) | (t.H2 << 38);
-        ulong w2 = (t.H2 >> 26) | (t.H3 << 25);
-        ulong w3 = (t.H3 >> 39) | (t.H4 << 12);
+            ulong w0 = t.H0 | (t.H1 << 51);
+            ulong w1 = (t.H1 >> 13) | (t.H2 << 38);
+            ulong w2 = (t.H2 >> 26) | (t.H3 << 25);
+            ulong w3 = (t.H3 >> 39) | (t.H4 << 12);
 
-        BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(0, 8), w0);
-        BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(8, 8), w1);
-        BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(16, 8), w2);
-        BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(24, 8), w3);
+            BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(0, 8), w0);
+            BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(8, 8), w1);
+            BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(16, 8), w2);
+            BinaryPrimitives.WriteUInt64LittleEndian(destination.Slice(24, 8), w3);
+        }
+        finally
+        {
+            Wipe(ref t);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -173,43 +182,66 @@ internal struct FieldElement25519
     public static FieldElement25519 Invert(in FieldElement25519 z)
     {
         // Fixed addition chain for z^(p - 2) = z^(2^255 - 21) mod (2^255 - 19)
-        FieldElement25519 z2 = Square(in z);
-        FieldElement25519 z9 = Square(in z2);
-        z9 = Square(in z9);
-        z9 = Mul(in z9, in z);         // z^9
-        FieldElement25519 z11 = Mul(in z9, in z2); // z^11
+        FieldElement25519 z2 = default, z9 = default, z11 = default, t = default;
+        FieldElement25519 z5_0 = default, z10_0 = default, z20_0 = default, z50_0 = default, z100_0 = default;
+        try
+        {
+            z2 = Square(in z);
+            z9 = Square(in z2);
+            z9 = Square(in z9);
+            z9 = Mul(in z9, in z);         // z^9
+            z11 = Mul(in z9, in z2);       // z^11
 
-        FieldElement25519 t = Square(in z11);
-        FieldElement25519 z5_0 = Mul(in t, in z9); // z^(2^5 - 1)
+            t = Square(in z11);
+            z5_0 = Mul(in t, in z9);       // z^(2^5 - 1)
 
-        t = Square(in z5_0);
-        for (int i = 1; i < 5; i++) t = Square(in t);
-        FieldElement25519 z10_0 = Mul(in t, in z5_0); // z^(2^10 - 1)
+            t = Square(in z5_0);
+            for (int i = 1; i < 5; i++) t = Square(in t);
+            z10_0 = Mul(in t, in z5_0);    // z^(2^10 - 1)
 
-        t = Square(in z10_0);
-        for (int i = 1; i < 10; i++) t = Square(in t);
-        FieldElement25519 z20_0 = Mul(in t, in z10_0); // z^(2^20 - 1)
+            t = Square(in z10_0);
+            for (int i = 1; i < 10; i++) t = Square(in t);
+            z20_0 = Mul(in t, in z10_0);   // z^(2^20 - 1)
 
-        t = Square(in z20_0);
-        for (int i = 1; i < 20; i++) t = Square(in t);
-        t = Mul(in t, in z20_0); // z^(2^40 - 1)
+            t = Square(in z20_0);
+            for (int i = 1; i < 20; i++) t = Square(in t);
+            t = Mul(in t, in z20_0);       // z^(2^40 - 1)
 
-        for (int i = 0; i < 10; i++) t = Square(in t);
-        FieldElement25519 z50_0 = Mul(in t, in z10_0); // z^(2^50 - 1)
+            for (int i = 0; i < 10; i++) t = Square(in t);
+            z50_0 = Mul(in t, in z10_0);   // z^(2^50 - 1)
 
-        t = Square(in z50_0);
-        for (int i = 1; i < 50; i++) t = Square(in t);
-        FieldElement25519 z100_0 = Mul(in t, in z50_0); // z^(2^100 - 1)
+            t = Square(in z50_0);
+            for (int i = 1; i < 50; i++) t = Square(in t);
+            z100_0 = Mul(in t, in z50_0);  // z^(2^100 - 1)
 
-        t = Square(in z100_0);
-        for (int i = 1; i < 100; i++) t = Square(in t);
-        t = Mul(in t, in z100_0); // z^(2^200 - 1)
+            t = Square(in z100_0);
+            for (int i = 1; i < 100; i++) t = Square(in t);
+            t = Mul(in t, in z100_0);      // z^(2^200 - 1)
 
-        for (int i = 0; i < 50; i++) t = Square(in t);
-        t = Mul(in t, in z50_0); // z^(2^250 - 1)
+            for (int i = 0; i < 50; i++) t = Square(in t);
+            t = Mul(in t, in z50_0);       // z^(2^250 - 1)
 
-        for (int i = 0; i < 5; i++) t = Square(in t);
-        return Mul(in t, in z11); // z^(2^255 - 21)
+            for (int i = 0; i < 5; i++) t = Square(in t);
+            return Mul(in t, in z11);      // z^(2^255 - 21)
+        }
+        finally
+        {
+            Wipe(ref z2);
+            Wipe(ref z9);
+            Wipe(ref z11);
+            Wipe(ref t);
+            Wipe(ref z5_0);
+            Wipe(ref z10_0);
+            Wipe(ref z20_0);
+            Wipe(ref z50_0);
+            Wipe(ref z100_0);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Wipe(ref FieldElement25519 fe)
+    {
+        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref fe, 1)));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -43,4 +43,64 @@ internal static unsafe class XxHash3KernelAvx512
         acc = (xorShift ^ key) * s_scramblePrime;
         acc.Store(accumulators);
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void ProcessBlocks(
+        ulong* accumulators,
+        byte* source,
+        int blocks,
+        int stripesPerBlock,
+        int blockLength,
+        byte* secret,
+        int secretLength)
+    {
+        Vector512<ulong> acc = Vector512.Load(accumulators);
+        byte* scrambleSecret = secret + secretLength - XxHash3Constants.StripeLengthBytes;
+        Vector512<ulong> scrambleKey = Vector512.Load((ulong*)scrambleSecret);
+
+        for (int b = 0; b < blocks; b++)
+        {
+            byte* blockSource = source + ((long)b * blockLength);
+            for (int s = 0; s < stripesPerBlock; s++)
+            {
+                byte* stripe = blockSource + (s * XxHash3Constants.StripeLengthBytes);
+                byte* sec = secret + (s * XxHash3Constants.SecretConsumeRateBytes);
+
+                Vector512<ulong> data = Vector512.Load((ulong*)stripe);
+                Vector512<ulong> key = Vector512.Load((ulong*)sec);
+                Vector512<ulong> dataKey = data ^ key;
+
+                Vector512<ulong> shifted = Vector512.ShiftRightLogical(dataKey, 32);
+                Vector512<ulong> product = Avx512F.Multiply(dataKey.AsUInt32(), shifted.AsUInt32()).AsUInt64();
+                Vector512<ulong> swapped = Vector512.Shuffle(data, s_swapMask);
+                acc = acc + swapped + product;
+            }
+
+            Vector512<ulong> xorShift = acc ^ Vector512.ShiftRightLogical(acc, 47);
+            acc = (xorShift ^ scrambleKey) * s_scramblePrime;
+        }
+
+        acc.Store(accumulators);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void AccumulateStripes(ulong* accumulators, byte* source, int stripesCount, byte* secret)
+    {
+        Vector512<ulong> acc = Vector512.Load(accumulators);
+        for (int s = 0; s < stripesCount; s++)
+        {
+            byte* stripe = source + (s * XxHash3Constants.StripeLengthBytes);
+            byte* sec = secret + (s * XxHash3Constants.SecretConsumeRateBytes);
+
+            Vector512<ulong> data = Vector512.Load((ulong*)stripe);
+            Vector512<ulong> key = Vector512.Load((ulong*)sec);
+            Vector512<ulong> dataKey = data ^ key;
+
+            Vector512<ulong> shifted = Vector512.ShiftRightLogical(dataKey, 32);
+            Vector512<ulong> product = Avx512F.Multiply(dataKey.AsUInt32(), shifted.AsUInt32()).AsUInt64();
+            Vector512<ulong> swapped = Vector512.Shuffle(data, s_swapMask);
+            acc = acc + swapped + product;
+        }
+        acc.Store(accumulators);
+    }
 }

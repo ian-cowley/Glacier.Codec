@@ -12,7 +12,74 @@ using System.Runtime.Intrinsics.X86;
 /// </summary>
 internal static unsafe class Blake3KernelAvx512
 {
-    public static bool IsSupported => Avx512F.IsSupported && Avx512BW.IsSupported;
+    public static bool IsSupported => Avx512F.IsSupported && Avx512BW.IsSupported && BitConverter.IsLittleEndian;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose4x4In128(
+        Vector512<uint> a, Vector512<uint> b, Vector512<uint> c, Vector512<uint> d,
+        out Vector512<uint> t0, out Vector512<uint> t1, out Vector512<uint> t2, out Vector512<uint> t3)
+    {
+        Vector512<uint> u0 = Avx512F.UnpackLow(a, b);
+        Vector512<uint> u1 = Avx512F.UnpackHigh(a, b);
+        Vector512<uint> u2 = Avx512F.UnpackLow(c, d);
+        Vector512<uint> u3 = Avx512F.UnpackHigh(c, d);
+
+        t0 = Avx512F.UnpackLow(u0.AsUInt64(), u2.AsUInt64()).AsUInt32();
+        t1 = Avx512F.UnpackHigh(u0.AsUInt64(), u2.AsUInt64()).AsUInt32();
+        t2 = Avx512F.UnpackLow(u1.AsUInt64(), u3.AsUInt64()).AsUInt32();
+        t3 = Avx512F.UnpackHigh(u1.AsUInt64(), u3.AsUInt64()).AsUInt32();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose16x16(Span<Vector512<uint>> m)
+    {
+        Transpose4x4In128(m[0],  m[1],  m[2],  m[3],  out Vector512<uint> t0,  out Vector512<uint> t1,  out Vector512<uint> t2,  out Vector512<uint> t3);
+        Transpose4x4In128(m[4],  m[5],  m[6],  m[7],  out Vector512<uint> t4,  out Vector512<uint> t5,  out Vector512<uint> t6,  out Vector512<uint> t7);
+        Transpose4x4In128(m[8],  m[9],  m[10], m[11], out Vector512<uint> t8,  out Vector512<uint> t9,  out Vector512<uint> t10, out Vector512<uint> t11);
+        Transpose4x4In128(m[12], m[13], m[14], m[15], out Vector512<uint> t12, out Vector512<uint> t13, out Vector512<uint> t14, out Vector512<uint> t15);
+
+        TransposeCross128(t0, t4, t8,  t12, out m[0], out m[4], out m[8],  out m[12]);
+        TransposeCross128(t1, t5, t9,  t13, out m[1], out m[5], out m[9],  out m[13]);
+        TransposeCross128(t2, t6, t10, t14, out m[2], out m[6], out m[10], out m[14]);
+        TransposeCross128(t3, t7, t11, t15, out m[3], out m[7], out m[11], out m[15]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TransposeCross128(
+        Vector512<uint> a, Vector512<uint> b, Vector512<uint> c, Vector512<uint> d,
+        out Vector512<uint> o0, out Vector512<uint> o1, out Vector512<uint> o2, out Vector512<uint> o3)
+    {
+        Vector512<uint> p0 = Avx512F.Shuffle4x128(a, b, 0x44);
+        Vector512<uint> p1 = Avx512F.Shuffle4x128(c, d, 0x44);
+        Vector512<uint> p2 = Avx512F.Shuffle4x128(a, b, 0xEE);
+        Vector512<uint> p3 = Avx512F.Shuffle4x128(c, d, 0xEE);
+
+        o0 = Avx512F.Shuffle4x128(p0, p1, 0x88);
+        o1 = Avx512F.Shuffle4x128(p0, p1, 0xDD);
+        o2 = Avx512F.Shuffle4x128(p2, p3, 0x88);
+        o3 = Avx512F.Shuffle4x128(p2, p3, 0xDD);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store16Cvs(Span<Vector512<uint>> cv, byte* outCvs)
+    {
+        Transpose4x4In128(cv[0], cv[1], cv[2], cv[3], out Vector512<uint> t0, out Vector512<uint> t1, out Vector512<uint> t2, out Vector512<uint> t3);
+        Transpose4x4In128(cv[4], cv[5], cv[6], cv[7], out Vector512<uint> t4, out Vector512<uint> t5, out Vector512<uint> t6, out Vector512<uint> t7);
+
+        Store4ChunksCvs(t0, t4, outCvs + 0 * 32);
+        Store4ChunksCvs(t1, t5, outCvs + 1 * 32);
+        Store4ChunksCvs(t2, t6, outCvs + 2 * 32);
+        Store4ChunksCvs(t3, t7, outCvs + 3 * 32);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store4ChunksCvs(Vector512<uint> lo, Vector512<uint> hi, byte* outCvsBase)
+    {
+        Vector256.Create(Avx512F.ExtractVector128(lo, 0), Avx512F.ExtractVector128(hi, 0)).Store((uint*)(outCvsBase + 0 * 32));
+        Vector256.Create(Avx512F.ExtractVector128(lo, 1), Avx512F.ExtractVector128(hi, 1)).Store((uint*)(outCvsBase + 4 * 32));
+        Vector256.Create(Avx512F.ExtractVector128(lo, 2), Avx512F.ExtractVector128(hi, 2)).Store((uint*)(outCvsBase + 8 * 32));
+        Vector256.Create(Avx512F.ExtractVector128(lo, 3), Avx512F.ExtractVector128(hi, 3)).Store((uint*)(outCvsBase + 12 * 32));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void G_Avx512(
@@ -190,29 +257,11 @@ internal static unsafe class Blake3KernelAvx512
             v[14] = blockLen64;
             v[15] = Vector512.Create(blockFlags);
 
-            uint* p0  = (uint*)(chunksBase + (0 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p1  = (uint*)(chunksBase + (1 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p2  = (uint*)(chunksBase + (2 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p3  = (uint*)(chunksBase + (3 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p4  = (uint*)(chunksBase + (4 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p5  = (uint*)(chunksBase + (5 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p6  = (uint*)(chunksBase + (6 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p7  = (uint*)(chunksBase + (7 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p8  = (uint*)(chunksBase + (8 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p9  = (uint*)(chunksBase + (9 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p10 = (uint*)(chunksBase + (10 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p11 = (uint*)(chunksBase + (11 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p12 = (uint*)(chunksBase + (12 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p13 = (uint*)(chunksBase + (13 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p14 = (uint*)(chunksBase + (14 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-            uint* p15 = (uint*)(chunksBase + (15 * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize));
-
-            for (int w = 0; w < 16; w++)
+            for (int c = 0; c < 16; c++)
             {
-                m[w] = Vector512.Create(
-                    p0[w], p1[w], p2[w], p3[w], p4[w], p5[w], p6[w], p7[w],
-                    p8[w], p9[w], p10[w], p11[w], p12[w], p13[w], p14[w], p15[w]);
+                m[c] = Vector512.Load((uint*)(chunksBase + (c * Blake3Constants.ChunkSize) + (b * Blake3Constants.BlockSize)));
             }
+            Transpose16x16(m);
 
             ExecuteRounds_Avx512(v, m);
 
@@ -223,14 +272,7 @@ internal static unsafe class Blake3KernelAvx512
         }
 
         // Store 16 32-byte chaining values
-        for (int c = 0; c < 16; c++)
-        {
-            uint* dst = (uint*)(outCvs + (c * 32));
-            for (int i = 0; i < 8; i++)
-            {
-                dst[i] = cv[i].GetElement(c);
-            }
-        }
+        Store16Cvs(cv, outCvs);
     }
 
     /// <summary>
@@ -254,30 +296,12 @@ internal static unsafe class Blake3KernelAvx512
         v[14] = Vector512.Create(64u); // blockLen = 64
         v[15] = Vector512.Create(flags);
 
-        // Load message words across 16 parent blocks
-        uint* p0  = (uint*)(parentBlocksBase + (0 * 64));
-        uint* p1  = (uint*)(parentBlocksBase + (1 * 64));
-        uint* p2  = (uint*)(parentBlocksBase + (2 * 64));
-        uint* p3  = (uint*)(parentBlocksBase + (3 * 64));
-        uint* p4  = (uint*)(parentBlocksBase + (4 * 64));
-        uint* p5  = (uint*)(parentBlocksBase + (5 * 64));
-        uint* p6  = (uint*)(parentBlocksBase + (6 * 64));
-        uint* p7  = (uint*)(parentBlocksBase + (7 * 64));
-        uint* p8  = (uint*)(parentBlocksBase + (8 * 64));
-        uint* p9  = (uint*)(parentBlocksBase + (9 * 64));
-        uint* p10 = (uint*)(parentBlocksBase + (10 * 64));
-        uint* p11 = (uint*)(parentBlocksBase + (11 * 64));
-        uint* p12 = (uint*)(parentBlocksBase + (12 * 64));
-        uint* p13 = (uint*)(parentBlocksBase + (13 * 64));
-        uint* p14 = (uint*)(parentBlocksBase + (14 * 64));
-        uint* p15 = (uint*)(parentBlocksBase + (15 * 64));
-
-        for (int w = 0; w < 16; w++)
+        // Load message words across 16 parent blocks and transpose 16x16 in-register
+        for (int c = 0; c < 16; c++)
         {
-            m[w] = Vector512.Create(
-                p0[w], p1[w], p2[w], p3[w], p4[w], p5[w], p6[w], p7[w],
-                p8[w], p9[w], p10[w], p11[w], p12[w], p13[w], p14[w], p15[w]);
+            m[c] = Vector512.Load((uint*)(parentBlocksBase + (c * 64)));
         }
+        Transpose16x16(m);
 
         ExecuteRounds_Avx512(v, m);
 
@@ -286,11 +310,6 @@ internal static unsafe class Blake3KernelAvx512
             cv[i] = v[i] ^ v[i + 8];
 
         // Store 16 32-byte parent chaining values
-        for (int c = 0; c < 16; c++)
-        {
-            uint* dst = (uint*)(outCvs + (c * 32));
-            for (int i = 0; i < 8; i++)
-                dst[i] = cv[i].GetElement(c);
-        }
+        Store16Cvs(cv, outCvs);
     }
 }

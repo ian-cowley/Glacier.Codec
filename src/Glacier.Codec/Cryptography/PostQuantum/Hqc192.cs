@@ -4,7 +4,7 @@ using System;
 using System.Security.Cryptography;
 
 /// <summary>
-/// NIST-selected HQC-192 code-based Key Encapsulation Mechanism (NIST Security Level 3).
+/// HQC-192 Round-4 (2024-02-23 / PQClean) code-based Key Encapsulation Mechanism (Security Level 3).
 /// </summary>
 public sealed class Hqc192 : HqcEngine
 {

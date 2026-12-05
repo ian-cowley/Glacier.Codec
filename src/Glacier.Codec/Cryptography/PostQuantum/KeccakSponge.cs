@@ -69,17 +69,49 @@ internal struct KeccakSponge : IDisposable
     public unsafe void Absorb(ReadOnlySpan<byte> data)
     {
         fixed (ulong* s = _state)
+        fixed (byte* srcBase = data)
         {
             byte* stateBytes = (byte*)s;
             int offset = 0;
             int count = data.Length;
 
+            if (BitConverter.IsLittleEndian)
+            {
+                int rateWords = _rateInBytes >> 3;
+                while (_byteIndex == 0 && count >= _rateInBytes)
+                {
+                    byte* p = srcBase + offset;
+                    for (int w = 0; w < rateWords; w++)
+                    {
+                        s[w] ^= Unsafe.ReadUnaligned<ulong>(p + (w << 3));
+                    }
+
+                    Permute(s);
+                    offset += _rateInBytes;
+                    count -= _rateInBytes;
+                }
+            }
+
             while (count > 0)
             {
                 int toAbsorb = Math.Min(_rateInBytes - _byteIndex, count);
-                for (int i = 0; i < toAbsorb; i++)
+                byte* dst = stateBytes + _byteIndex;
+                byte* src = srcBase + offset;
+                int i = 0;
+
+                if (BitConverter.IsLittleEndian)
                 {
-                    stateBytes[_byteIndex + i] ^= data[offset + i];
+                    while (i + 8 <= toAbsorb)
+                    {
+                        ulong val = Unsafe.ReadUnaligned<ulong>(src + i);
+                        Unsafe.WriteUnaligned(dst + i, Unsafe.ReadUnaligned<ulong>(dst + i) ^ val);
+                        i += 8;
+                    }
+                }
+
+                for (; i < toAbsorb; i++)
+                {
+                    dst[i] ^= src[i];
                 }
 
                 _byteIndex += toAbsorb;
@@ -315,6 +347,7 @@ internal struct KeccakSponge : IDisposable
     /// FIPS 203 SamplePolyCBD_2 (Algorithm 8): Centered Binomial Distribution with eta=2.
     /// Samples 256 coefficients from 128 pseudo-random bytes.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SamplePolyCBD_2(ReadOnlySpan<byte> b, Span<short> poly)
     {
         for (int k = 0; k < 128; k++)

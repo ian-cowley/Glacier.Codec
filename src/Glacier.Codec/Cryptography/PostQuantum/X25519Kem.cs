@@ -10,7 +10,7 @@ using Glacier.Codec.Cryptography.EllipticCurve;
 /// Uses raw constant-time Montgomery ladder scalar multiplication on decapsulation so
 /// IND-CCA2 implicit rejection holds when combined with a post-quantum KEM.
 /// </summary>
-public sealed class X25519Kem : IKeyEncapsulationMechanism
+internal sealed class X25519Kem : IKeyEncapsulationMechanism
 {
     public const int PublicKeyBytes = X25519.KeySize;
     public const int SecretKeyBytes = X25519.KeySize;

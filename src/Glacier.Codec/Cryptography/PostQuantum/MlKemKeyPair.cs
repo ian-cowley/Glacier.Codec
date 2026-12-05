@@ -36,7 +36,8 @@ public readonly struct MlKemKeyPair : IDisposable
     /// <summary>Decapsulates a shared secret from received ciphertext using this key pair's secret key.</summary>
     public void Decapsulate(ReadOnlySpan<byte> ciphertext, Span<byte> sharedSecret)
     {
-        _engine.Decapsulate(_secretKey.ReadOnlySpan, ciphertext, sharedSecret);
+        using SecureMemoryLease lease = _secretKey.AcquireLease();
+        _engine.Decapsulate(lease.ReadOnlySpan, ciphertext, sharedSecret);
     }
 
     public void Dispose()

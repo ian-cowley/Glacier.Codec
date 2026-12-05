@@ -35,6 +35,7 @@ internal static class Sha256KernelArm64
         int blockCount = blocks.Length / 64;
         Vector128<uint> abcd = Vector128.Create(state.H0, state.H1, state.H2, state.H3);
         Vector128<uint> efgh = Vector128.Create(state.H4, state.H5, state.H6, state.H7);
+        Vector128<uint> w0 = default, w1 = default, w2 = default, w3 = default;
 
         for (int b = 0; b < blockCount; b++)
         {
@@ -43,33 +44,43 @@ internal static class Sha256KernelArm64
             Vector128<uint> origAbcd = abcd;
             Vector128<uint> origEfgh = efgh;
 
-            Vector128<uint> w0 = LoadBigEndian128(block.Slice(0, 16));
-            Vector128<uint> w1 = LoadBigEndian128(block.Slice(16, 16));
-            Vector128<uint> w2 = LoadBigEndian128(block.Slice(32, 16));
-            Vector128<uint> w3 = LoadBigEndian128(block.Slice(48, 16));
+            w0 = LoadBigEndian128(block.Slice(0, 16));
+            w1 = LoadBigEndian128(block.Slice(16, 16));
+            w2 = LoadBigEndian128(block.Slice(32, 16));
+            w3 = LoadBigEndian128(block.Slice(48, 16));
 
-            for (int t = 0; t < 16; t += 4)
+            for (int round = 0; round < 64; round += 16)
             {
-                Round4(ref abcd, ref efgh, w0, t);
-                Vector128<uint> s0 = ArmSha256.ScheduleUpdate0(w0, w1);
-                w0 = ArmSha256.ScheduleUpdate1(s0, w2, w3);
+                Round4(ref abcd, ref efgh, w0, round + 0);
+                if (round < 48)
+                {
+                    w0 = ArmSha256.ScheduleUpdate1(ArmSha256.ScheduleUpdate0(w0, w1), w2, w3);
+                }
 
-                Round4(ref abcd, ref efgh, w1, t + 4);
-                Vector128<uint> s1 = ArmSha256.ScheduleUpdate0(w1, w2);
-                w1 = ArmSha256.ScheduleUpdate1(s1, w3, w0);
+                Round4(ref abcd, ref efgh, w1, round + 4);
+                if (round < 48)
+                {
+                    w1 = ArmSha256.ScheduleUpdate1(ArmSha256.ScheduleUpdate0(w1, w2), w3, w0);
+                }
 
-                Round4(ref abcd, ref efgh, w2, t + 8);
-                Vector128<uint> s2 = ArmSha256.ScheduleUpdate0(w2, w3);
-                w2 = ArmSha256.ScheduleUpdate1(s2, w0, w1);
+                Round4(ref abcd, ref efgh, w2, round + 8);
+                if (round < 48)
+                {
+                    w2 = ArmSha256.ScheduleUpdate1(ArmSha256.ScheduleUpdate0(w2, w3), w0, w1);
+                }
 
-                Round4(ref abcd, ref efgh, w3, t + 12);
-                Vector128<uint> s3 = ArmSha256.ScheduleUpdate0(w3, w0);
-                w3 = ArmSha256.ScheduleUpdate1(s3, w1, w2);
+                Round4(ref abcd, ref efgh, w3, round + 12);
+                if (round < 48)
+                {
+                    w3 = ArmSha256.ScheduleUpdate1(ArmSha256.ScheduleUpdate0(w3, w0), w1, w2);
+                }
             }
 
             abcd += origAbcd;
             efgh += origEfgh;
         }
+
+        w0 = w1 = w2 = w3 = default;
 
         state.H0 = abcd.GetElement(0);
         state.H1 = abcd.GetElement(1);
@@ -87,16 +98,19 @@ internal static class Sha256KernelArm64
         Vector128<uint> k0 = Vector128.Create(K[round], K[round + 1], K[round + 2], K[round + 3]);
         Vector128<uint> wk = w + k0;
 
-        Vector128<uint> abcd1 = ArmSha256.HashUpdate1(abcd, efgh, wk);
-        Vector128<uint> efgh1 = ArmSha256.HashUpdate2(efgh, abcd, wk);
-
-        abcd = ArmSha256.HashUpdate1(abcd1, efgh1, wk);
-        efgh = ArmSha256.HashUpdate2(efgh1, abcd1, wk);
+        Vector128<uint> prevAbcd = abcd;
+        abcd = ArmSha256.HashUpdate1(abcd, efgh, wk);
+        efgh = ArmSha256.HashUpdate2(efgh, prevAbcd, wk);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<uint> LoadBigEndian128(ReadOnlySpan<byte> slice)
     {
+        if (BitConverter.IsLittleEndian && AdvSimd.IsSupported)
+        {
+            return AdvSimd.ReverseElement8(Vector128.Create(slice).AsUInt32()).AsUInt32();
+        }
+
         return Vector128.Create(
             BinaryPrimitives.ReadUInt32BigEndian(slice.Slice(0, 4)),
             BinaryPrimitives.ReadUInt32BigEndian(slice.Slice(4, 4)),

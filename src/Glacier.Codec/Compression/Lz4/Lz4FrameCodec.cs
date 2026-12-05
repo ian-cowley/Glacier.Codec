@@ -18,6 +18,24 @@ public static class Lz4FrameCodec
     public const uint MagicNumber = Lz4Constants.MagicNumber;
 
     /// <summary>
+    /// Computes the worst-case compressed LZ4 Frame size for an input buffer of length <paramref name="inputLength"/>.
+    /// </summary>
+    public static int MaximumCompressedFrameSize(int inputLength, bool contentChecksum = true, bool blockChecksum = false)
+    {
+        if (inputLength < 0 || inputLength > 2_113_929_216)
+        {
+            throw new ArgumentOutOfRangeException(nameof(inputLength));
+        }
+
+        int blockOverhead = 4 + (blockChecksum ? 4 : 0);
+        int numBlocks = inputLength == 0 ? 0 : (inputLength + Lz4Constants.BlockMaxSize64K - 1) / Lz4Constants.BlockMaxSize64K;
+        int trailerBytes = 4 + (contentChecksum ? 4 : 0);
+        long total = 7L + (long)numBlocks * blockOverhead + inputLength + trailerBytes;
+        if (total > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(inputLength));
+        return (int)total;
+    }
+
+    /// <summary>
     /// Encodes uncompressed payload into a self-contained LZ4 Frame format byte stream.
     /// </summary>
     public static int EncodeFrame(
@@ -25,10 +43,22 @@ public static class Lz4FrameCodec
         Span<byte> destination,
         bool contentChecksum = true,
         bool blockChecksum = false)
+        => EncodeFrame(source, destination, contentChecksum, blockChecksum, Lz4CompressionLevel.Default);
+
+    /// <summary>
+    /// Encodes uncompressed payload into a self-contained LZ4 Frame format byte stream using the specified level.
+    /// </summary>
+    public static int EncodeFrame(
+        ReadOnlySpan<byte> source,
+        Span<byte> destination,
+        bool contentChecksum,
+        bool blockChecksum,
+        Lz4CompressionLevel level)
     {
-        if (destination.Length < 15)
+        int minRequired = 7 + 4 + (contentChecksum ? 4 : 0);
+        if (destination.Length < minRequired)
         {
-            throw new ArgumentException("Destination buffer too small for LZ4 frame header.", nameof(destination));
+            throw new ArgumentException("Destination buffer too small for LZ4 frame header and trailer.", nameof(destination));
         }
 
         int dst = 0;
@@ -71,16 +101,17 @@ public static class Lz4FrameCodec
             return dst;
         }
 
-        // 5. Data Blocks (Chunked by 64KB max block size)
+        // 5. Data Blocks (Chunked by 64KB max block size; rent scratch slab once for all blocks)
+        int maxFirstChunk = Math.Min(source.Length, Lz4Constants.BlockMaxSize64K);
+        using var slab = UnmanagedSlabPool.Shared.Rent(Lz4Codec.MaximumCompressedSize(maxFirstChunk));
+
         int srcPos = 0;
         while (srcPos < source.Length)
         {
             int chunkSize = Math.Min(source.Length - srcPos, Lz4Constants.BlockMaxSize64K);
             ReadOnlySpan<byte> chunk = source.Slice(srcPos, chunkSize);
 
-            int maxCompSize = Lz4Codec.MaximumCompressedSize(chunkSize);
-            using var slab = UnmanagedSlabPool.Shared.Rent(maxCompSize);
-            int compLen = Lz4Codec.Compress(chunk, slab.Span);
+            int compLen = Lz4Codec.Compress(chunk, slab.Span, level);
 
             if (compLen >= chunkSize)
             {
@@ -153,9 +184,30 @@ public static class Lz4FrameCodec
     }
 
     /// <summary>
-    /// Decodes a complete LZ4 Frame format stream into destination uncompressed buffer.
+    /// Decodes all concatenated LZ4 Frame format streams into destination uncompressed buffer;
+    /// skippable frames are skipped, and trailing non-frame bytes throw <see cref="InvalidDataException"/>.
     /// </summary>
     public static int DecodeFrame(ReadOnlySpan<byte> source, Span<byte> destination)
+        => DecodeFrame(source, destination, out _);
+
+    internal static int DecodeFrame(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed)
+    {
+        if (source.Length < 7) throw new InvalidDataException("LZ4 frame too short.");
+
+        int src = 0;
+        int dst = 0;
+        while (src < source.Length)
+        {
+            int written = DecodeSingleFrame(source.Slice(src), destination.Slice(dst), out int frameConsumed);
+            src += frameConsumed;
+            dst = checked(dst + written);
+        }
+
+        bytesConsumed = src;
+        return dst;
+    }
+
+    private static int DecodeSingleFrame(ReadOnlySpan<byte> source, Span<byte> destination, out int consumed)
     {
         if (source.Length < 7) throw new InvalidDataException("LZ4 frame too short.");
 
@@ -167,6 +219,7 @@ public static class Lz4FrameCodec
             if (source.Length < 8) throw new InvalidDataException("Truncated skippable frame.");
             uint skipSize = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(4, 4));
             if ((ulong)skipSize > (ulong)(source.Length - 8)) throw new InvalidDataException("Skippable frame size exceeds buffer.");
+            consumed = 8 + (int)skipSize;
             return 0;
         }
 
@@ -197,6 +250,14 @@ public static class Lz4FrameCodec
         {
             throw new InvalidDataException($"Invalid LZ4 block max size ID: {blockMaxSizeId}");
         }
+        int blockMaxSize = blockMaxSizeId switch
+        {
+            4 => 64 * 1024,
+            5 => 256 * 1024,
+            6 => 1024 * 1024,
+            7 => 4 * 1024 * 1024,
+            _ => throw new InvalidDataException($"Invalid LZ4 block max size ID: {blockMaxSizeId}")
+        };
 
         ulong contentSize = 0;
         if (contentSizeFlag)
@@ -209,7 +270,12 @@ public static class Lz4FrameCodec
         if (dictIdFlag)
         {
             if (4 > source.Length - src) throw new InvalidDataException("LZ4 truncated dict ID field.");
+            uint dictId = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(src, 4));
             src += 4;
+            if (dictId != 0)
+            {
+                throw new InvalidDataException($"LZ4 dictionary frames (DictID=0x{dictId:X8}) are not supported.");
+            }
         }
 
         // Validate Header Checksum
@@ -240,6 +306,8 @@ public static class Lz4FrameCodec
             bool isUncompressed = (blockSize & 0x80000000U) != 0;
             int size = (int)(blockSize & 0x7FFFFFFFU);
 
+            if (size == 0) throw new InvalidDataException("Invalid LZ4 uncompressed block with zero payload size.");
+            if (size > blockMaxSize) throw new InvalidDataException($"LZ4 block compressed size ({size}) exceeds frame block maximum ({blockMaxSize}).");
             if (size > source.Length - src) throw new InvalidDataException("LZ4 data block truncated.");
 
             ReadOnlySpan<byte> blockData = source.Slice(src, size);
@@ -263,12 +331,14 @@ public static class Lz4FrameCodec
             else if (blockIndependence)
             {
                 int decomp = Lz4Codec.Decompress(blockData, destination.Slice(dst));
+                if (decomp > blockMaxSize) throw new InvalidDataException($"LZ4 decompressed block size ({decomp}) exceeds frame block maximum ({blockMaxSize}).");
                 dst += decomp;
             }
             else
             {
                 int historyStart = Math.Max(0, dst - Lz4Constants.MaxDistance);
                 int decomp = Lz4Codec.DecompressFromOffset(blockData, destination, dst, historyStart);
+                if (decomp > blockMaxSize) throw new InvalidDataException($"LZ4 decompressed block size ({decomp}) exceeds frame block maximum ({blockMaxSize}).");
                 dst += decomp;
             }
         }
@@ -293,20 +363,30 @@ public static class Lz4FrameCodec
             uint computedCsum = XxHash32.Hash(destination.Slice(0, dst), 0);
             if (storedCsum != computedCsum)
             {
+                destination.Slice(0, dst).Clear();
                 throw new InvalidDataException($"Corrupt LZ4 content checksum: expected 0x{computedCsum:X8}, got 0x{storedCsum:X8}.");
             }
         }
 
+        consumed = src;
         return dst;
     }
 }
 
 /// <summary>
-/// Stateful, zero-allocation streaming LZ4 compressor.
+/// Zero-allocation chunk-framed LZ4 compressor (encodes each chunk as an independent raw LZ4 block).
+/// For stateful multi-chunk LZ4 Frame compression with a single frame header, checksums, and EndMark,
+/// use <see cref="Lz4FrameEncoderStream"/>.
 /// </summary>
 public sealed class Lz4StreamCompressor : IStreamingCompressor
 {
+    private readonly Lz4CompressionLevel _level;
     private bool _isDisposed;
+
+    public Lz4StreamCompressor(Lz4CompressionLevel level = Lz4CompressionLevel.Default)
+    {
+        _level = level;
+    }
 
     /// <inheritdoc />
     public void Reset()
@@ -318,7 +398,7 @@ public sealed class Lz4StreamCompressor : IStreamingCompressor
     public int CompressChunk(ReadOnlySpan<byte> source, Span<byte> destination, bool isFinalChunk)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
-        return Lz4Codec.Compress(source, destination);
+        return Lz4Codec.Compress(source, destination, _level);
     }
 
     /// <inheritdoc />
@@ -335,7 +415,8 @@ public sealed class Lz4StreamCompressor : IStreamingCompressor
 }
 
 /// <summary>
-/// Stateful, zero-allocation streaming LZ4 decompressor.
+/// Zero-allocation chunk-framed LZ4 decompressor (decodes complete raw LZ4 blocks per call).
+/// For arbitrary byte-at-a-time or split-frame streaming decompression, use <see cref="Lz4FrameDecoderStream"/>.
 /// </summary>
 public sealed class Lz4StreamDecompressor : IStreamingDecompressor
 {
