@@ -30,6 +30,21 @@ public static class HuffmanDecoder
         public ushort Code;
     }
 
+    private static void SortByWeight(Span<SymbolInfo> s)
+    {
+        for (int i = 1; i < s.Length; i++)
+        {
+            var key = s[i];
+            int j = i - 1;
+            while (j >= 0 && (s[j].Weight > key.Weight || (s[j].Weight == key.Weight && s[j].Symbol > key.Symbol)))
+            {
+                s[j + 1] = s[j];
+                j--;
+            }
+            s[j + 1] = key;
+        }
+    }
+
     /// <summary>
     /// Builds an 11-bit maximum direct lookup Huffman table from literal section description bytes.
     /// </summary>
@@ -75,6 +90,10 @@ public static class HuffmanDecoder
             ReadOnlySpan<byte> fseBytes = source.Slice(1, fseStreamLength);
             Span<FseTableEntry> fseTable = stackalloc FseTableEntry[64];
             int fseHeaderBytes = FseDecoder.ReadTable(fseBytes, maxSymbol: 255, maxAccuracyLog: 6, fseTable, out int accuracyLog);
+            if (fseHeaderBytes >= fseStreamLength)
+            {
+                throw new InvalidDataException("Truncated FSE Huffman weight stream.");
+            }
 
             // Decode weights using 2 interleaved states from backward bitstream per RFC 8878 Section 4.2.1.2
             var bitReader = new ZstdBitReader(fseBytes.Slice(fseHeaderBytes));
@@ -104,6 +123,11 @@ public static class HuffmanDecoder
                     break;
                 }
                 state2 = fseTable[(int)state2].NewState + add2;
+            }
+
+            if (numSymbols >= 255 && !bitReader.IsFinished)
+            {
+                throw new InvalidDataException("Corrupted FSE Huffman weights: symbol count exceeded 255 with unconsumed bits.");
             }
         }
 
@@ -154,11 +178,7 @@ public static class HuffmanDecoder
 
         var activeSlice = symbols.Slice(0, activeCount);
         // Sort primarily by weight ascending (largest NumBits first), secondarily by symbol value ascending
-        activeSlice.Sort((a, b) =>
-        {
-            if (a.Weight != b.Weight) return a.Weight.CompareTo(b.Weight);
-            return a.Symbol.CompareTo(b.Symbol);
-        });
+        SortByWeight(activeSlice);
 
         // Assign canonical codes
         int code = 0;
@@ -208,6 +228,12 @@ public static class HuffmanDecoder
         int maxBits,
         Span<byte> destination)
     {
+        if (compressedStream.IsEmpty)
+        {
+            if (destination.IsEmpty) return;
+            throw new InvalidDataException("Corrupted Huffman bitstream: empty stream missing end-mark sentinel.");
+        }
+
         var bitReader = new ZstdBitReader(compressedStream);
         for (int i = 0; i < destination.Length; i++)
         {
@@ -215,6 +241,11 @@ public static class HuffmanDecoder
             var entry = table[(int)bits];
             destination[i] = entry.Symbol;
             bitReader.ConsumeBits(entry.NumBits);
+        }
+
+        if (!bitReader.IsFinished)
+        {
+            throw new InvalidDataException("Corrupted Huffman bitstream: trailing unconsumed bits at end of stream.");
         }
     }
 

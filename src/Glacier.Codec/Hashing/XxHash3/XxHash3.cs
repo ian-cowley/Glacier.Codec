@@ -416,103 +416,78 @@ public static unsafe class XxHash3
         int blockLength = stripesPerBlock * XxHash3Constants.StripeLengthBytes;
         int blocks = (length - 1) / blockLength;
 
-        // Choose fast vectorized kernel based on CPU capabilities
-        bool hasAvx512 = CpuCapabilities.HasAvx512F && XxHash3KernelAvx512.IsSupported;
-        bool hasAvx2 = CpuCapabilities.HasAvx2 && XxHash3KernelAvx2.IsSupported;
+        // Choose fast vectorized kernel based on CPU capabilities (hoisted out of loops)
+        int stripesRemaining = ((length - 1) - (blocks * blockLength)) / XxHash3Constants.StripeLengthBytes;
+        byte* lastBlockSource = source + ((long)blocks * blockLength);
+        byte* tailStripe = source + length - XxHash3Constants.StripeLengthBytes;
+        byte* tailSecret = secret + secretLength - XxHash3Constants.StripeLengthBytes - XxHash3Constants.SecretLastAccStartBytes;
+
+        if (CpuCapabilities.HasAvx512F && XxHash3KernelAvx512.IsSupported)
+        {
+            if (blocks > 0)
+            {
+                XxHash3KernelAvx512.ProcessBlocks(accumulators, source, blocks, stripesPerBlock, blockLength, secret, secretLength);
+            }
+            if (stripesRemaining > 0)
+            {
+                XxHash3KernelAvx512.AccumulateStripes(accumulators, lastBlockSource, stripesRemaining, secret);
+            }
+            XxHash3KernelAvx512.AccumulateStripe(accumulators, tailStripe, tailSecret);
+            return;
+        }
+
+        if (CpuCapabilities.HasAvx2 && XxHash3KernelAvx2.IsSupported)
+        {
+            if (blocks > 0)
+            {
+                XxHash3KernelAvx2.ProcessBlocks(accumulators, source, blocks, stripesPerBlock, blockLength, secret, secretLength);
+            }
+            if (stripesRemaining > 0)
+            {
+                XxHash3KernelAvx2.AccumulateStripes(accumulators, lastBlockSource, stripesRemaining, secret);
+            }
+            XxHash3KernelAvx2.AccumulateStripe(accumulators, tailStripe, tailSecret);
+            return;
+        }
+
         bool hasNeon = CpuCapabilities.IsArm64 && XxHash3KernelArmNeon.IsSupported;
+        byte* scrambleSecret = secret + secretLength - XxHash3Constants.StripeLengthBytes;
 
         for (int b = 0; b < blocks; b++)
         {
-            byte* blockSource = source + (b * blockLength);
+            byte* blockSource = source + ((long)b * blockLength);
             for (int s = 0; s < stripesPerBlock; s++)
             {
                 byte* stripeSource = blockSource + (s * XxHash3Constants.StripeLengthBytes);
                 byte* stripeSecret = secret + (s * XxHash3Constants.SecretConsumeRateBytes);
 
-                if (hasAvx512)
-                {
-                    XxHash3KernelAvx512.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-                }
-                else if (hasAvx2)
-                {
-                    XxHash3KernelAvx2.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-                }
-                else if (hasNeon)
-                {
+                if (hasNeon)
                     XxHash3KernelArmNeon.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-                }
                 else
-                {
                     XxHash3KernelScalar.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-                }
             }
 
-            byte* scrambleSecret = secret + secretLength - XxHash3Constants.StripeLengthBytes;
-            if (hasAvx512)
-            {
-                XxHash3KernelAvx512.Scramble(accumulators, scrambleSecret);
-            }
-            else if (hasAvx2)
-            {
-                XxHash3KernelAvx2.Scramble(accumulators, scrambleSecret);
-            }
-            else if (hasNeon)
-            {
+            if (hasNeon)
                 XxHash3KernelArmNeon.Scramble(accumulators, scrambleSecret);
-            }
             else
-            {
                 XxHash3KernelScalar.Scramble(accumulators, scrambleSecret);
-            }
         }
-
-        // Final remaining block
-        int stripesRemaining = ((length - 1) - (blocks * blockLength)) / XxHash3Constants.StripeLengthBytes;
-        byte* lastBlockSource = source + (blocks * blockLength);
 
         for (int s = 0; s < stripesRemaining; s++)
         {
             byte* stripeSource = lastBlockSource + (s * XxHash3Constants.StripeLengthBytes);
             byte* stripeSecret = secret + (s * XxHash3Constants.SecretConsumeRateBytes);
 
-            if (hasAvx512)
-            {
-                XxHash3KernelAvx512.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-            }
-            else if (hasAvx2)
-            {
-                XxHash3KernelAvx2.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-            }
-            else if (hasNeon)
-            {
+            if (hasNeon)
                 XxHash3KernelArmNeon.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-            }
             else
-            {
                 XxHash3KernelScalar.AccumulateStripe(accumulators, stripeSource, stripeSecret);
-            }
         }
 
-        // Last stripe overlapping tail (source + length - 64)
-        byte* tailStripe = source + length - XxHash3Constants.StripeLengthBytes;
-        byte* tailSecret = secret + secretLength - XxHash3Constants.StripeLengthBytes - XxHash3Constants.SecretLastAccStartBytes;
-
-        if (hasAvx512)
-        {
-            XxHash3KernelAvx512.AccumulateStripe(accumulators, tailStripe, tailSecret);
-        }
-        else if (hasAvx2)
-        {
-            XxHash3KernelAvx2.AccumulateStripe(accumulators, tailStripe, tailSecret);
-        }
-        else if (hasNeon)
-        {
+        if (hasNeon)
             XxHash3KernelArmNeon.AccumulateStripe(accumulators, tailStripe, tailSecret);
-        }
         else
-        {
             XxHash3KernelScalar.AccumulateStripe(accumulators, tailStripe, tailSecret);
-        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

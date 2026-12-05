@@ -1,6 +1,7 @@
 namespace Glacier.Codec.Cryptography.PostQuantum;
 
 using System;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -99,9 +100,42 @@ public sealed class HybridKem : IKeyEncapsulationMechanism
         SecretKeySizeInBytes = checked(primary.SecretKeySizeInBytes + secondary.SecretKeySizeInBytes + PkHashBytes);
         CiphertextSizeInBytes = checked(primary.CiphertextSizeInBytes + secondary.CiphertextSizeInBytes);
 
-        _domainLabel = domainLabel.IsEmpty
-            ? Encoding.UTF8.GetBytes($"Glacier.HybridKem.v1|{primary.AlgorithmName}+{secondary.AlgorithmName}")
-            : domainLabel.ToArray();
+        if (algorithm != KemAlgorithm.CustomHybrid)
+        {
+            string algBinding = $"Glacier.HybridKem.v1|{primary.AlgorithmName}+{secondary.AlgorithmName}";
+            if (domainLabel.IsEmpty)
+            {
+                _domainLabel = Encoding.UTF8.GetBytes(algBinding);
+            }
+            else
+            {
+                byte[] prefix = Encoding.UTF8.GetBytes($"{algBinding}|");
+                _domainLabel = new byte[prefix.Length + domainLabel.Length];
+                prefix.CopyTo(_domainLabel.AsSpan());
+                domainLabel.CopyTo(_domainLabel.AsSpan(prefix.Length));
+            }
+        }
+        else
+        {
+            // Length-delimit custom component names and caller label so delimiters inside AlgorithmName cannot collide.
+            byte[] headerPrefix = "Glacier.HybridKem.v1|"u8.ToArray();
+            byte[] p1Bytes = Encoding.UTF8.GetBytes(primary.AlgorithmName);
+            byte[] p2Bytes = Encoding.UTF8.GetBytes(secondary.AlgorithmName);
+            int totalLen = headerPrefix.Length + 4 + p1Bytes.Length + 4 + p2Bytes.Length + 4 + domainLabel.Length;
+            _domainLabel = new byte[totalLen];
+
+            int off = 0;
+            headerPrefix.CopyTo(_domainLabel.AsSpan(off)); off += headerPrefix.Length;
+            BinaryPrimitives.WriteInt32LittleEndian(_domainLabel.AsSpan(off, 4), p1Bytes.Length); off += 4;
+            p1Bytes.CopyTo(_domainLabel.AsSpan(off)); off += p1Bytes.Length;
+            BinaryPrimitives.WriteInt32LittleEndian(_domainLabel.AsSpan(off, 4), p2Bytes.Length); off += 4;
+            p2Bytes.CopyTo(_domainLabel.AsSpan(off)); off += p2Bytes.Length;
+            BinaryPrimitives.WriteInt32LittleEndian(_domainLabel.AsSpan(off, 4), domainLabel.Length); off += 4;
+            if (!domainLabel.IsEmpty)
+            {
+                domainLabel.CopyTo(_domainLabel.AsSpan(off));
+            }
+        }
     }
 
     /// <summary>Generates a <see cref="KemKeyPair"/> backed by <see cref="Memory.SecureMemory"/>.</summary>

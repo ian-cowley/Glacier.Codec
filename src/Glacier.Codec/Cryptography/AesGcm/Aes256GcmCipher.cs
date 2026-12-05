@@ -2,6 +2,7 @@ namespace Glacier.Codec.Cryptography.AesGcm;
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Threading;
 using Glacier.Codec.Cryptography;
 using Glacier.Codec.Hardware;
@@ -10,6 +11,7 @@ using Glacier.Codec.Memory;
 /// <summary>
 /// Authenticated Encryption with Associated Data (AEAD) cipher utilizing AES-256-GCM (NIST SP 800-38D).
 /// Features zero-allocation steady-state encryption/decryption, hardware acceleration, and fail-secure tag verification.
+/// Callers must ensure input spans passed to <see cref="Decrypt"/> are not concurrently mutated.
 /// </summary>
 public sealed class Aes256GcmCipher : IAeadCipher
 {
@@ -40,8 +42,8 @@ public sealed class Aes256GcmCipher : IAeadCipher
         _expandedKeys = new SecureMemory(ExpandedKeyBytes);
         _hTable = new SecureMemory(HTableBytes);
 
-        AesGcmKernel.ExpandKey(key, _expandedKeys.Span);
-        AesGcmKernel.PrecomputeHTable(_expandedKeys.ReadOnlySpan, _hTable.Span);
+        AesGcmKernel.ExpandKey(key, _expandedKeys!.Span);
+        AesGcmKernel.PrecomputeHTable(_expandedKeys.ReadOnlySpan, _hTable!.Span);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -59,12 +61,20 @@ public sealed class Aes256GcmCipher : IAeadCipher
             throw new ArgumentException($"Tag destination must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (ciphertext.Length < plaintext.Length)
             throw new ArgumentException($"Ciphertext destination buffer too small ({ciphertext.Length} bytes) for plaintext ({plaintext.Length} bytes).", nameof(ciphertext));
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
 
-        if (plaintext.Length >= 256 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+        SecureMemory? expandedKeys = Volatile.Read(ref _expandedKeys);
+        SecureMemory? hTable = Volatile.Read(ref _hTable);
+        ObjectDisposedException.ThrowIf(expandedKeys is null || hTable is null, this);
+
+        using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
+        using SecureMemoryLease hTableLease = hTable.AcquireLease();
+
+        if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
         {
             AesGcmParallelEngine.EncryptParallel(
-                _expandedKeys!.ReadOnlySpan,
-                _hTable!.ReadOnlySpan,
+                expandedKeysLease.ReadOnlySpan,
+                hTableLease.ReadOnlySpan,
                 nonce,
                 plaintext,
                 ciphertext,
@@ -74,8 +84,8 @@ public sealed class Aes256GcmCipher : IAeadCipher
         }
 
         AesGcmKernel.Encrypt(
-            _expandedKeys!.ReadOnlySpan,
-            _hTable!.ReadOnlySpan,
+            expandedKeysLease.ReadOnlySpan,
+            hTableLease.ReadOnlySpan,
             nonce,
             plaintext,
             ciphertext,
@@ -94,16 +104,24 @@ public sealed class Aes256GcmCipher : IAeadCipher
         ThrowIfDisposed();
         if (nonce.Length != NonceSize)
             throw new ArgumentException($"Nonce must be exactly {NonceSize} bytes (received {nonce.Length}).", nameof(nonce));
-        if (tag.Length < TagSize)
-            throw new ArgumentException($"Tag must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (tag.Length != TagSize)
+            throw new ArgumentException($"Tag must be exactly {TagSize} bytes (received {tag.Length}).", nameof(tag));
         if (plaintext.Length < ciphertext.Length)
             throw new ArgumentException($"Plaintext destination buffer too small ({plaintext.Length} bytes) for ciphertext ({ciphertext.Length} bytes).", nameof(plaintext));
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
 
-        if (ciphertext.Length >= 256 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+        SecureMemory? expandedKeys = Volatile.Read(ref _expandedKeys);
+        SecureMemory? hTable = Volatile.Read(ref _hTable);
+        ObjectDisposedException.ThrowIf(expandedKeys is null || hTable is null, this);
+
+        using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
+        using SecureMemoryLease hTableLease = hTable.AcquireLease();
+
+        if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
         {
             return AesGcmParallelEngine.DecryptParallel(
-                _expandedKeys!.ReadOnlySpan,
-                _hTable!.ReadOnlySpan,
+                expandedKeysLease.ReadOnlySpan,
+                hTableLease.ReadOnlySpan,
                 nonce,
                 ciphertext,
                 tag,
@@ -112,8 +130,8 @@ public sealed class Aes256GcmCipher : IAeadCipher
         }
 
         return AesGcmKernel.Decrypt(
-            _expandedKeys!.ReadOnlySpan,
-            _hTable!.ReadOnlySpan,
+            expandedKeysLease.ReadOnlySpan,
+            hTableLease.ReadOnlySpan,
             nonce,
             ciphertext,
             tag,
@@ -129,8 +147,36 @@ public sealed class Aes256GcmCipher : IAeadCipher
         Span<byte> tag,
         ReadOnlySpan<byte> associatedData = default)
     {
-        using var cipher = new Aes256GcmCipher(key);
-        cipher.Encrypt(plaintext, associatedData, nonce, ciphertext, tag);
+        if (key.Length != KeySize)
+            throw new ArgumentException($"AES-256 key must be exactly {KeySize} bytes (received {key.Length}).", nameof(key));
+        if (nonce.Length != NonceSize)
+            throw new ArgumentException($"Nonce must be exactly {NonceSize} bytes (received {nonce.Length}).", nameof(nonce));
+        if (tag.Length < TagSize)
+            throw new ArgumentException($"Tag destination must be at least {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (ciphertext.Length < plaintext.Length)
+            throw new ArgumentException($"Ciphertext destination buffer too small ({ciphertext.Length} bytes) for plaintext ({plaintext.Length} bytes).", nameof(ciphertext));
+        AeadValidation.ThrowIfPartialOverlap(plaintext, ciphertext);
+
+        Span<byte> expandedKeys = stackalloc byte[ExpandedKeyBytes];
+        Span<byte> hTable = stackalloc byte[HTableBytes];
+        try
+        {
+            AesGcmKernel.ExpandKey(key, expandedKeys);
+            AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
+
+            if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            {
+                AesGcmParallelEngine.EncryptParallel(expandedKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
+                return;
+            }
+
+            AesGcmKernel.Encrypt(expandedKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(expandedKeys);
+            CryptographicOperations.ZeroMemory(hTable);
+        }
     }
 
     public static bool DecryptBlock(
@@ -141,18 +187,43 @@ public sealed class Aes256GcmCipher : IAeadCipher
         Span<byte> plaintext,
         ReadOnlySpan<byte> associatedData = default)
     {
-        using var cipher = new Aes256GcmCipher(key);
-        return cipher.Decrypt(ciphertext, associatedData, nonce, tag, plaintext);
+        if (key.Length != KeySize)
+            throw new ArgumentException($"AES-256 key must be exactly {KeySize} bytes (received {key.Length}).", nameof(key));
+        if (nonce.Length != NonceSize)
+            throw new ArgumentException($"Nonce must be exactly {NonceSize} bytes (received {nonce.Length}).", nameof(nonce));
+        if (tag.Length != TagSize)
+            throw new ArgumentException($"Tag must be exactly {TagSize} bytes (received {tag.Length}).", nameof(tag));
+        if (plaintext.Length < ciphertext.Length)
+            throw new ArgumentException($"Plaintext destination buffer too small ({plaintext.Length} bytes) for ciphertext ({ciphertext.Length} bytes).", nameof(plaintext));
+        AeadValidation.ThrowIfPartialOverlap(ciphertext, plaintext);
+
+        Span<byte> expandedKeys = stackalloc byte[ExpandedKeyBytes];
+        Span<byte> hTable = stackalloc byte[HTableBytes];
+        try
+        {
+            AesGcmKernel.ExpandKey(key, expandedKeys);
+            AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
+
+            if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            {
+                return AesGcmParallelEngine.DecryptParallel(expandedKeys, hTable, nonce, ciphertext, tag, plaintext, associatedData);
+            }
+
+            return AesGcmKernel.Decrypt(expandedKeys, hTable, nonce, ciphertext, tag, plaintext, associatedData);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(expandedKeys);
+            CryptographicOperations.ZeroMemory(hTable);
+        }
     }
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _expandedKeys?.Dispose();
-            _expandedKeys = null;
-            _hTable?.Dispose();
-            _hTable = null;
+            Interlocked.Exchange(ref _expandedKeys, null)?.Dispose();
+            Interlocked.Exchange(ref _hTable, null)?.Dispose();
             GC.SuppressFinalize(this);
         }
     }

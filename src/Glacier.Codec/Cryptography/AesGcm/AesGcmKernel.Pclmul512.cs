@@ -28,15 +28,16 @@ internal static unsafe class AesGcmKernelPclmul512
         15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void Ghash8Blocks(
+    public static void Ghash8BlocksFromVectors(
         ref ulong yHi,
         ref ulong yLo,
-        byte* pBlocks,
+        Vector512<byte> rawA,
+        Vector512<byte> rawB,
         Vector512<ulong> h8to5,
         Vector512<ulong> h4to1)
     {
-        Vector512<ulong> xA = Avx512BW.Shuffle(Vector512.Load(pBlocks), ByteReverseMask512).AsUInt64();
-        Vector512<ulong> xB = Avx512BW.Shuffle(Vector512.Load(pBlocks + 64), ByteReverseMask512).AsUInt64();
+        Vector512<ulong> xA = Avx512BW.Shuffle(rawA, ByteReverseMask512).AsUInt64();
+        Vector512<ulong> xB = Avx512BW.Shuffle(rawB, ByteReverseMask512).AsUInt64();
 
         Vector512<ulong> yInit = Vector512.Create(yLo, yHi, 0, 0, 0, 0, 0, 0);
         xA ^= yInit;
@@ -57,6 +58,23 @@ internal static unsafe class AesGcmKernelPclmul512
         Vector128<ulong> z2 = Fold512(z2_512);
 
         AesGcmKernelPclmul.Reduce(z0, z1, z2, out yHi, out yLo);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Ghash8Blocks(
+        ref ulong yHi,
+        ref ulong yLo,
+        byte* pBlocks,
+        Vector512<ulong> h8to5,
+        Vector512<ulong> h4to1)
+    {
+        Ghash8BlocksFromVectors(
+            ref yHi,
+            ref yLo,
+            Vector512.Load(pBlocks),
+            Vector512.Load(pBlocks + 64),
+            h8to5,
+            h4to1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

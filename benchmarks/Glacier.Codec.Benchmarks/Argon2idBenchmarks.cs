@@ -24,20 +24,23 @@ public class Argon2idBenchmarks
     }
 
     [Benchmark(Description = "Argon2id Fast Profile (t=1, m=1MB, p=4)")]
-    public void Argon2id_Fast_1MB()
+    public byte Argon2id_Fast_1MB()
     {
         Argon2id.DeriveKey(_password, _salt, _derivedKey, iterations: 1, memoryKb: 1024, parallelism: 4);
+        return _derivedKey[0];
     }
 
     [Benchmark(Description = "Argon2id Medium Profile (t=3, m=8MB, p=4)")]
-    public void Argon2id_Medium_8MB()
+    public byte Argon2id_Medium_8MB()
     {
         Argon2id.DeriveKey(_password, _salt, _derivedKey, iterations: 3, memoryKb: 8192, parallelism: 4);
+        return _derivedKey[0];
     }
 
-    [Benchmark(Description = "Argon2id RFC 9106 Recommended (t=3, m=64MB, p=4)")]
-    public void Argon2id_RFC9106_64MB()
+    [Benchmark(Description = "Argon2id RFC 9106 Production (t=3, m=64MB, p=4)")]
+    public byte Argon2id_RFC9106_64MB()
     {
         Argon2id.DeriveKey(_password, _salt, _derivedKey, iterations: 3, memoryKb: 65536, parallelism: 4);
+        return _derivedKey[0];
     }
 }

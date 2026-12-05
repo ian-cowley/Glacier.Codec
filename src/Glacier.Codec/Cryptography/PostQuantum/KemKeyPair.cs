@@ -48,7 +48,8 @@ public readonly struct KemKeyPair : IDisposable
     /// <summary>Decapsulates a shared secret from received ciphertext using this key pair's secret key.</summary>
     public void Decapsulate(ReadOnlySpan<byte> ciphertext, Span<byte> sharedSecret)
     {
-        _engine.Decapsulate(_secretKey.ReadOnlySpan, ciphertext, sharedSecret);
+        using SecureMemoryLease lease = _secretKey.AcquireLease();
+        _engine.Decapsulate(lease.ReadOnlySpan, ciphertext, sharedSecret);
     }
 
     /// <summary>Zeroizes the underlying <see cref="SecureMemory"/> secret key buffer.</summary>

@@ -3,7 +3,9 @@ namespace Glacier.Codec.Cryptography.PostQuantum;
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Glacier.Codec.Memory;
 
 /// <summary>
 /// Parameterized pure C# implementation of NIST FIPS 204 Module-Lattice-Based Digital Signature
@@ -25,6 +27,7 @@ public class MlDsaEngine : ISignatureAlgorithm
     private const int MaxRejectionAttempts = 1_000;
 
     private static readonly int[] s_zetas = PrecomputeZetas();
+    private static readonly int[] s_zetasMont = PrecomputeZetasMont(s_zetas);
 
     public static MlDsaEngine MlDsa65 { get; } = new(
         SignatureAlgorithm.MlDsa65, "ML-DSA-65",
@@ -102,14 +105,21 @@ public class MlDsaEngine : ISignatureAlgorithm
 
         Span<byte> seedIn = stackalloc byte[34];
         Span<byte> expanded = stackalloc byte[128];
-        int[] aHat = new int[_k * _l * N];
-        int[] s1 = new int[_l * N];
-        int[] s2 = new int[_k * N];
-        int[] s1Hat = new int[_l * N];
-        int[] t = new int[_k * N];
-        int[] t1 = new int[_k * N];
-        int[] t0 = new int[_k * N];
         Span<byte> tr = stackalloc byte[64];
+
+        int polyKL = _k * _l * N;
+        int polyL = _l * N;
+        int polyK = _k * N;
+        int totalInts = polyKL + (2 * polyL) + (4 * polyK);
+        using SlabLease scratch = UnmanagedSlabPool.Shared.Rent(totalInts * sizeof(int));
+        Span<int> all = MemoryMarshal.Cast<byte, int>(scratch.Span.Slice(0, totalInts * sizeof(int)));
+        Span<int> aHat = all.Slice(0, polyKL);
+        Span<int> s1 = all.Slice(polyKL, polyL);
+        Span<int> s2 = all.Slice(polyKL + polyL, polyK);
+        Span<int> s1Hat = all.Slice(polyKL + polyL + polyK, polyL);
+        Span<int> t = all.Slice(polyKL + (2 * polyL) + polyK, polyK);
+        Span<int> t1 = all.Slice(polyKL + (2 * polyL) + (2 * polyK), polyK);
+        Span<int> t0 = all.Slice(polyKL + (2 * polyL) + (3 * polyK), polyK);
 
         try
         {
@@ -125,20 +135,20 @@ public class MlDsaEngine : ISignatureAlgorithm
             ExpandA(rho, aHat);
             ExpandS(rhoPrime, s1, s2);
 
-            Array.Copy(s1, s1Hat, s1.Length);
+            s1.CopyTo(s1Hat);
             for (int i = 0; i < _l; i++)
             {
-                PolyNtt(s1Hat.AsSpan(i * N, N));
+                PolyNtt(s1Hat.Slice(i * N, N));
             }
 
             MatrixVectorMulNtt(aHat, s1Hat, t);
             for (int i = 0; i < _k; i++)
             {
-                Span<int> tPoly = t.AsSpan(i * N, N);
+                Span<int> tPoly = t.Slice(i * N, N);
                 PolyInvNtt(tPoly);
-                ReadOnlySpan<int> s2Poly = s2.AsSpan(i * N, N);
-                Span<int> t1Poly = t1.AsSpan(i * N, N);
-                Span<int> t0Poly = t0.AsSpan(i * N, N);
+                ReadOnlySpan<int> s2Poly = s2.Slice(i * N, N);
+                Span<int> t1Poly = t1.Slice(i * N, N);
+                Span<int> t0Poly = t0.Slice(i * N, N);
                 for (int c = 0; c < N; c++)
                 {
                     int val = ModQ(tPoly[c] + s2Poly[c]);
@@ -153,7 +163,7 @@ public class MlDsaEngine : ISignatureAlgorithm
             rho.CopyTo(pk.Slice(0, 32));
             for (int i = 0; i < _k; i++)
             {
-                SimplePack10(t1.AsSpan(i * N, N), pk.Slice(32 + (i * T1BytesPerPoly), T1BytesPerPoly));
+                SimplePack10(t1.Slice(i * N, N), pk.Slice(32 + (i * T1BytesPerPoly), T1BytesPerPoly));
             }
 
             KeccakSponge.Shake256(pk, tr);
@@ -167,17 +177,17 @@ public class MlDsaEngine : ISignatureAlgorithm
 
             for (int i = 0; i < _l; i++)
             {
-                PackEta(s1.AsSpan(i * N, N), _eta, sk.Slice(off, _sBytesPerPoly));
+                PackEta(s1.Slice(i * N, N), _eta, sk.Slice(off, _sBytesPerPoly));
                 off += _sBytesPerPoly;
             }
             for (int i = 0; i < _k; i++)
             {
-                PackEta(s2.AsSpan(i * N, N), _eta, sk.Slice(off, _sBytesPerPoly));
+                PackEta(s2.Slice(i * N, N), _eta, sk.Slice(off, _sBytesPerPoly));
                 off += _sBytesPerPoly;
             }
             for (int i = 0; i < _k; i++)
             {
-                PackT0(t0.AsSpan(i * N, N), sk.Slice(off, T0BytesPerPoly));
+                PackT0(t0.Slice(i * N, N), sk.Slice(off, T0BytesPerPoly));
                 off += T0BytesPerPoly;
             }
         }
@@ -186,10 +196,7 @@ public class MlDsaEngine : ISignatureAlgorithm
             CryptographicOperations.ZeroMemory(seedIn);
             CryptographicOperations.ZeroMemory(expanded);
             CryptographicOperations.ZeroMemory(tr);
-            Array.Clear(s1);
-            Array.Clear(s2);
-            Array.Clear(s1Hat);
-            Array.Clear(t0);
+            all.Clear();
         }
     }
 
@@ -295,23 +302,34 @@ public class MlDsaEngine : ISignatureAlgorithm
         ReadOnlySpan<byte> rho = secretKey.Slice(0, 32);
         ReadOnlySpan<byte> kKey = secretKey.Slice(32, 32);
 
-        int[] s1 = new int[_l * N];
-        int[] s2 = new int[_k * N];
-        int[] t0 = new int[_k * N];
-        int[] aHat = new int[_k * _l * N];
-        int[] y = new int[_l * N];
-        int[] yHat = new int[_l * N];
-        int[] w = new int[_k * N];
-        int[] w1 = new int[_k * N];
-        int[] c = new int[N];
-        int[] cHat = new int[N];
-        int[] z = new int[_l * N];
-        int[] r0 = new int[_k * N];
-        int[] h = new int[_k * N];
-        int[] cs1Poly = new int[N];
-        int[] cs2Poly = new int[N];
-        int[] ct0Poly = new int[N];
-        byte[] w1Packed = new byte[_k * W1BytesPerPoly];
+        int polyKL = _k * _l * N;
+        int polyL = _l * N;
+        int polyK = _k * N;
+        int totalInts = polyKL + (4 * polyL) + (6 * polyK) + (5 * N);
+        int w1PackedBytes = _k * W1BytesPerPoly;
+        int intBytes = totalInts * sizeof(int);
+        using SlabLease scratch = UnmanagedSlabPool.Shared.Rent(intBytes + w1PackedBytes);
+        Span<int> all = MemoryMarshal.Cast<byte, int>(scratch.Span.Slice(0, intBytes));
+        Span<byte> w1Packed = scratch.Span.Slice(intBytes, w1PackedBytes);
+
+        int cursor = 0;
+        Span<int> s1 = all.Slice(cursor, polyL); cursor += polyL;
+        Span<int> s2 = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> t0 = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> aHat = all.Slice(cursor, polyKL); cursor += polyKL;
+        Span<int> y = all.Slice(cursor, polyL); cursor += polyL;
+        Span<int> yHat = all.Slice(cursor, polyL); cursor += polyL;
+        Span<int> w = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> w1 = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> z = all.Slice(cursor, polyL); cursor += polyL;
+        Span<int> r0 = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> h = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> c = all.Slice(cursor, N); cursor += N;
+        Span<int> cHat = all.Slice(cursor, N); cursor += N;
+        Span<int> cs1Poly = all.Slice(cursor, N); cursor += N;
+        Span<int> cs2Poly = all.Slice(cursor, N); cursor += N;
+        Span<int> ct0Poly = all.Slice(cursor, N);
+
         Span<byte> rhoPrimePrime = stackalloc byte[64];
         Span<byte> rhoPPSeed = stackalloc byte[32 + 32 + 64];
         Span<byte> cTilde = stackalloc byte[_cTildeBytes];
@@ -321,27 +339,27 @@ public class MlDsaEngine : ISignatureAlgorithm
             int off = 128;
             for (int i = 0; i < _l; i++)
             {
-                if (!TryUnpackEta(secretKey.Slice(off, _sBytesPerPoly), _eta, s1.AsSpan(i * N, N)))
+                if (!TryUnpackEta(secretKey.Slice(off, _sBytesPerPoly), _eta, s1.Slice(i * N, N)))
                     throw new CryptographicException("Invalid or corrupted ML-DSA secret key (s1 out of bounds).");
                 off += _sBytesPerPoly;
             }
             for (int i = 0; i < _k; i++)
             {
-                if (!TryUnpackEta(secretKey.Slice(off, _sBytesPerPoly), _eta, s2.AsSpan(i * N, N)))
+                if (!TryUnpackEta(secretKey.Slice(off, _sBytesPerPoly), _eta, s2.Slice(i * N, N)))
                     throw new CryptographicException("Invalid or corrupted ML-DSA secret key (s2 out of bounds).");
                 off += _sBytesPerPoly;
             }
             for (int i = 0; i < _k; i++)
             {
-                UnpackT0(secretKey.Slice(off, T0BytesPerPoly), t0.AsSpan(i * N, N));
+                UnpackT0(secretKey.Slice(off, T0BytesPerPoly), t0.Slice(i * N, N));
                 off += T0BytesPerPoly;
             }
 
-            for (int i = 0; i < _l; i++) PolyNtt(s1.AsSpan(i * N, N));
+            for (int i = 0; i < _l; i++) PolyNtt(s1.Slice(i * N, N));
             for (int i = 0; i < _k; i++)
             {
-                PolyNtt(s2.AsSpan(i * N, N));
-                PolyNtt(t0.AsSpan(i * N, N));
+                PolyNtt(s2.Slice(i * N, N));
+                PolyNtt(t0.Slice(i * N, N));
             }
 
             ExpandA(rho, aHat);
@@ -355,21 +373,21 @@ public class MlDsaEngine : ISignatureAlgorithm
             for (int attempt = 0; attempt < MaxRejectionAttempts; attempt++, kappa += _l)
             {
                 ExpandMask(rhoPrimePrime, kappa, y);
-                Array.Copy(y, yHat, y.Length);
-                for (int i = 0; i < _l; i++) PolyNtt(yHat.AsSpan(i * N, N));
+                y.CopyTo(yHat);
+                for (int i = 0; i < _l; i++) PolyNtt(yHat.Slice(i * N, N));
 
                 MatrixVectorMulNtt(aHat, yHat, w);
                 for (int i = 0; i < _k; i++)
                 {
-                    Span<int> wPoly = w.AsSpan(i * N, N);
+                    Span<int> wPoly = w.Slice(i * N, N);
                     PolyInvNtt(wPoly);
-                    Span<int> w1Poly = w1.AsSpan(i * N, N);
+                    Span<int> w1Poly = w1.Slice(i * N, N);
                     for (int j = 0; j < N; j++)
                     {
                         Decompose(wPoly[j], out int hi, out _);
                         w1Poly[j] = hi;
                     }
-                    SimplePack4(w1Poly, w1Packed.AsSpan(i * W1BytesPerPoly, W1BytesPerPoly));
+                    SimplePack4(w1Poly, w1Packed.Slice(i * W1BytesPerPoly, W1BytesPerPoly));
                 }
 
                 using (var cSponge = new KeccakSponge(rateInBytes: 136))
@@ -381,65 +399,50 @@ public class MlDsaEngine : ISignatureAlgorithm
                 }
 
                 SampleInBall(cTilde, c);
-                c.AsSpan().CopyTo(cHat);
+                c.CopyTo(cHat);
                 PolyNtt(cHat);
 
-                bool rejected = false;
+                int rejectMask = 0;
                 int zLimit = Gamma1 - _beta;
                 for (int i = 0; i < _l; i++)
                 {
-                    PolyPointwiseMul(cHat, s1.AsSpan(i * N, N), cs1Poly);
+                    PolyPointwiseMul(cHat, s1.Slice(i * N, N), cs1Poly);
                     PolyInvNtt(cs1Poly);
-                    Span<int> zPoly = z.AsSpan(i * N, N);
-                    ReadOnlySpan<int> yPoly = y.AsSpan(i * N, N);
+                    Span<int> zPoly = z.Slice(i * N, N);
+                    ReadOnlySpan<int> yPoly = y.Slice(i * N, N);
                     for (int j = 0; j < N; j++)
                     {
                         int cs1Val = CenterModQ(cs1Poly[j]);
                         int yVal = CenterModQ(yPoly[j]);
                         int zSigned = yVal + cs1Val;
-                        if (Math.Abs(zSigned) >= zLimit)
-                        {
-                            rejected = true;
-                            break;
-                        }
+                        rejectMask |= (zLimit - 1 - AbsConstantTime(zSigned)) >> 31;
                         zPoly[j] = zSigned;
                     }
-                    if (rejected) break;
                 }
-                if (rejected) continue;
 
                 int r0Limit = Gamma2 - _beta;
                 int hintCount = 0;
                 for (int i = 0; i < _k; i++)
                 {
-                    PolyPointwiseMul(cHat, s2.AsSpan(i * N, N), cs2Poly);
+                    PolyPointwiseMul(cHat, s2.Slice(i * N, N), cs2Poly);
                     PolyInvNtt(cs2Poly);
-                    ReadOnlySpan<int> wPoly = w.AsSpan(i * N, N);
-                    Span<int> r0Poly = r0.AsSpan(i * N, N);
+                    ReadOnlySpan<int> wPoly = w.Slice(i * N, N);
+                    Span<int> r0Poly = r0.Slice(i * N, N);
                     for (int j = 0; j < N; j++)
                     {
                         int wMinusCs2 = ModQ(wPoly[j] - cs2Poly[j]);
                         Decompose(wMinusCs2, out _, out int r0Signed);
-                        if (Math.Abs(r0Signed) >= r0Limit)
-                        {
-                            rejected = true;
-                            break;
-                        }
+                        rejectMask |= (r0Limit - 1 - AbsConstantTime(r0Signed)) >> 31;
                         r0Poly[j] = wMinusCs2;
                     }
-                    if (rejected) break;
 
-                    PolyPointwiseMul(cHat, t0.AsSpan(i * N, N), ct0Poly);
+                    PolyPointwiseMul(cHat, t0.Slice(i * N, N), ct0Poly);
                     PolyInvNtt(ct0Poly);
-                    Span<int> hPoly = h.AsSpan(i * N, N);
+                    Span<int> hPoly = h.Slice(i * N, N);
                     for (int j = 0; j < N; j++)
                     {
                         int ct0Signed = CenterModQ(ct0Poly[j]);
-                        if (Math.Abs(ct0Signed) >= Gamma2)
-                        {
-                            rejected = true;
-                            break;
-                        }
+                        rejectMask |= (Gamma2 - 1 - AbsConstantTime(ct0Signed)) >> 31;
 
                         int negCt0 = ModQ(-ct0Signed);
                         int wMinusCs2PlusCt0 = ModQ(r0Poly[j] + ct0Signed);
@@ -447,13 +450,9 @@ public class MlDsaEngine : ISignatureAlgorithm
                         hPoly[j] = bit;
                         hintCount += bit;
                     }
-                    if (rejected || hintCount > _omega)
-                    {
-                        rejected = true;
-                        break;
-                    }
                 }
-                if (rejected) continue;
+                rejectMask |= (_omega - hintCount) >> 31;
+                if (rejectMask != 0) continue;
 
                 // Encode signature = cTilde || BitPackZ(z) || HintBitPack(h)
                 Span<byte> sig = signature.Slice(0, SignatureSizeInBytes);
@@ -461,7 +460,7 @@ public class MlDsaEngine : ISignatureAlgorithm
                 int sOff = _cTildeBytes;
                 for (int i = 0; i < _l; i++)
                 {
-                    PackZ(z.AsSpan(i * N, N), sig.Slice(sOff, ZBytesPerPoly));
+                    PackZ(z.Slice(i * N, N), sig.Slice(sOff, ZBytesPerPoly));
                     sOff += ZBytesPerPoly;
                 }
                 PackHints(h, sig.Slice(sOff, _omega + _k));
@@ -475,16 +474,8 @@ public class MlDsaEngine : ISignatureAlgorithm
             CryptographicOperations.ZeroMemory(rhoPrimePrime);
             CryptographicOperations.ZeroMemory(rhoPPSeed);
             CryptographicOperations.ZeroMemory(cTilde);
-            Array.Clear(s1);
-            Array.Clear(s2);
-            Array.Clear(t0);
-            Array.Clear(y);
-            Array.Clear(yHat);
-            Array.Clear(z);
-            Array.Clear(r0);
-            Array.Clear(cs1Poly);
-            Array.Clear(cs2Poly);
-            Array.Clear(ct0Poly);
+            all.Clear();
+            w1Packed.Clear();
         }
     }
 
@@ -534,29 +525,43 @@ public class MlDsaEngine : ISignatureAlgorithm
         ReadOnlySpan<byte> rho = publicKey.Slice(0, 32);
         ReadOnlySpan<byte> cTilde = signature.Slice(0, _cTildeBytes);
 
-        int[] z = new int[_l * N];
+        int polyKL = _k * _l * N;
+        int polyL = _l * N;
+        int polyK = _k * N;
+        int totalInts = polyKL + polyL + (3 * polyK) + (3 * N);
+        using SlabLease scratch = UnmanagedSlabPool.Shared.Rent(totalInts * sizeof(int));
+        Span<int> all = MemoryMarshal.Cast<byte, int>(scratch.Span.Slice(0, totalInts * sizeof(int)));
+
+        int cursor = 0;
+        Span<int> aHat = all.Slice(cursor, polyKL); cursor += polyKL;
+        Span<int> z = all.Slice(cursor, polyL); cursor += polyL;
+        Span<int> h = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> t1 = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> wApprox = all.Slice(cursor, polyK); cursor += polyK;
+        Span<int> cHat = all.Slice(cursor, N); cursor += N;
+        Span<int> ct1Poly = all.Slice(cursor, N); cursor += N;
+        Span<int> w1Poly = all.Slice(cursor, N);
+
         int zOff = _cTildeBytes;
         int zBound = Gamma1 - _beta;
         for (int i = 0; i < _l; i++)
         {
-            if (!TryUnpackZ(signature.Slice(zOff, ZBytesPerPoly), zBound, z.AsSpan(i * N, N)))
+            if (!TryUnpackZ(signature.Slice(zOff, ZBytesPerPoly), zBound, z.Slice(i * N, N)))
             {
                 return false;
             }
             zOff += ZBytesPerPoly;
         }
 
-        int[] h = new int[_k * N];
         if (!TryUnpackHints(signature.Slice(zOff, _omega + _k), h))
         {
             return false;
         }
 
-        int[] t1 = new int[_k * N];
         for (int i = 0; i < _k; i++)
         {
-            SimpleUnpack10(publicKey.Slice(32 + (i * T1BytesPerPoly), T1BytesPerPoly), t1.AsSpan(i * N, N));
-            Span<int> t1Poly = t1.AsSpan(i * N, N);
+            Span<int> t1Poly = t1.Slice(i * N, N);
+            SimpleUnpack10(publicKey.Slice(32 + (i * T1BytesPerPoly), T1BytesPerPoly), t1Poly);
             for (int j = 0; j < N; j++)
             {
                 t1Poly[j] = ModQ((long)t1Poly[j] << D);
@@ -564,12 +569,11 @@ public class MlDsaEngine : ISignatureAlgorithm
             PolyNtt(t1Poly);
         }
 
-        int[] aHat = new int[_k * _l * N];
         ExpandA(rho, aHat);
 
         for (int i = 0; i < _l; i++)
         {
-            Span<int> zPoly = z.AsSpan(i * N, N);
+            Span<int> zPoly = z.Slice(i * N, N);
             for (int j = 0; j < N; j++)
             {
                 zPoly[j] = ModQ(zPoly[j]);
@@ -577,33 +581,29 @@ public class MlDsaEngine : ISignatureAlgorithm
             PolyNtt(zPoly);
         }
 
-        int[] cHat = new int[N];
         SampleInBall(cTilde, cHat);
         PolyNtt(cHat);
 
-        int[] wApprox = new int[_k * N];
         MatrixVectorMulNtt(aHat, z, wApprox);
 
-        int[] ct1Poly = new int[N];
-        byte[] w1Packed = new byte[_k * W1BytesPerPoly];
-        int[] w1Poly = new int[N];
+        Span<byte> w1Packed = stackalloc byte[_k * W1BytesPerPoly];
 
         for (int i = 0; i < _k; i++)
         {
-            PolyPointwiseMul(cHat, t1.AsSpan(i * N, N), ct1Poly);
-            Span<int> wPoly = wApprox.AsSpan(i * N, N);
+            PolyPointwiseMul(cHat, t1.Slice(i * N, N), ct1Poly);
+            Span<int> wPoly = wApprox.Slice(i * N, N);
             for (int j = 0; j < N; j++)
             {
                 wPoly[j] = ModQ(wPoly[j] - ct1Poly[j]);
             }
             PolyInvNtt(wPoly);
 
-            ReadOnlySpan<int> hPoly = h.AsSpan(i * N, N);
+            ReadOnlySpan<int> hPoly = h.Slice(i * N, N);
             for (int j = 0; j < N; j++)
             {
                 w1Poly[j] = UseHint(hPoly[j], wPoly[j]);
             }
-            SimplePack4(w1Poly, w1Packed.AsSpan(i * W1BytesPerPoly, W1BytesPerPoly));
+            SimplePack4(w1Poly, w1Packed.Slice(i * W1BytesPerPoly, W1BytesPerPoly));
         }
 
         Span<byte> cTildePrime = stackalloc byte[_cTildeBytes];
@@ -634,78 +634,76 @@ public class MlDsaEngine : ISignatureAlgorithm
         sponge.Squeeze(muDest64);
     }
 
-    private void ExpandA(ReadOnlySpan<byte> rho32, int[] aHat)
+    private void ExpandA(ReadOnlySpan<byte> rho32, Span<int> aHat)
     {
-        Span<byte> seed = stackalloc byte[34];
-        Span<byte> block = stackalloc byte[168];
-        rho32.CopyTo(seed.Slice(0, 32));
-
+        int total = _k * _l;
+        Span<byte> jCoords = stackalloc byte[total];
+        Span<byte> iCoords = stackalloc byte[total];
+        int idx = 0;
         for (int i = 0; i < _k; i++)
         {
             for (int j = 0; j < _l; j++)
             {
-                seed[32] = (byte)j;
-                seed[33] = (byte)i;
-                Span<int> dst = aHat.AsSpan(((i * _l) + j) * N, N);
-
-                using var sponge = new KeccakSponge(rateInBytes: 168);
-                sponge.Absorb(seed);
-                sponge.Pad(0x1F);
-
-                int count = 0;
-                while (count < N)
-                {
-                    sponge.Squeeze(block);
-                    for (int p = 0; p + 3 <= 168 && count < N; p += 3)
-                    {
-                        uint b0 = block[p];
-                        uint b1 = block[p + 1];
-                        uint b2 = (uint)(block[p + 2] & 0x7F);
-                        int val = (int)(b0 | (b1 << 8) | (b2 << 16));
-                        if (val < Q)
-                        {
-                            dst[count++] = val;
-                        }
-                    }
-                }
+                jCoords[idx] = (byte)j;
+                iCoords[idx] = (byte)i;
+                idx++;
             }
         }
+        KeccakBatched.ExpandABatchMlDsa(rho32, jCoords, iCoords, aHat, total);
     }
 
-    private void ExpandS(ReadOnlySpan<byte> rhoPrime64, int[] s1, int[] s2)
+    private void ExpandS(ReadOnlySpan<byte> rhoPrime64, Span<int> s1, Span<int> s2)
     {
+        const int batchBlockBytes = 3 * 136; // 408 bytes covers >=99.99% of eta=2 and eta=4 polynomials
+        int total = _l + _k;
         Span<byte> seed = stackalloc byte[66];
         Span<byte> block = stackalloc byte[136];
+        using SlabLease batchLease = UnmanagedSlabPool.Shared.Rent(total * batchBlockBytes);
+        Span<byte> batchOut = batchLease.Span.Slice(0, total * batchBlockBytes);
         rhoPrime64.CopyTo(seed.Slice(0, 64));
 
         try
         {
-            for (int r = 0; r < _l + _k; r++)
+            KeccakBatched.Shake256Seed66Batch(rhoPrime64, 0, total, batchBlockBytes, batchOut);
+
+            for (int r = 0; r < total; r++)
             {
-                BinaryPrimitives.WriteUInt16LittleEndian(seed.Slice(64, 2), (ushort)r);
                 Span<int> dst = r < _l
-                    ? s1.AsSpan(r * N, N)
-                    : s2.AsSpan((r - _l) * N, N);
+                    ? s1.Slice(r * N, N)
+                    : s2.Slice((r - _l) * N, N);
 
-                using var sponge = new KeccakSponge(rateInBytes: 136);
-                sponge.Absorb(seed);
-                sponge.Pad(0x1F);
-
+                ReadOnlySpan<byte> laneBytes = batchOut.Slice(r * batchBlockBytes, batchBlockBytes);
                 int count = 0;
-                while (count < N)
+                for (int p = 0; p < batchBlockBytes && count < N; p++)
                 {
-                    sponge.Squeeze(block);
-                    for (int p = 0; p < 136 && count < N; p++)
+                    int z0 = laneBytes[p] & 0x0F;
+                    int z1 = laneBytes[p] >> 4;
+                    if (TryMapBoundedS(z0, _eta, out int c0))
+                        dst[count++] = c0;
+                    if (count < N && TryMapBoundedS(z1, _eta, out int c1))
+                        dst[count++] = c1;
+                }
+
+                if (count < N)
+                {
+                    // Extremely rare tail: re-squeeze via scalar sponge to avoid skipping ahead of 408 bytes
+                    BinaryPrimitives.WriteUInt16LittleEndian(seed.Slice(64, 2), (ushort)r);
+                    using var sponge = new KeccakSponge(rateInBytes: 136);
+                    sponge.Absorb(seed);
+                    sponge.Pad(0x1F);
+
+                    count = 0;
+                    while (count < N)
                     {
-                        int z0 = block[p] & 0x0F;
-                        int z1 = block[p] >> 4;
-                        if (TryMapBoundedS(z0, _eta, out int c0))
+                        sponge.Squeeze(block);
+                        for (int p = 0; p < 136 && count < N; p++)
                         {
-                            dst[count++] = c0;
-                        }
-                        if (count < N && TryMapBoundedS(z1, _eta, out int c1))
-                        {
-                            dst[count++] = c1;
+                            int z0 = block[p] & 0x0F;
+                            int z1 = block[p] >> 4;
+                            if (TryMapBoundedS(z0, _eta, out int c0))
+                                dst[count++] = c0;
+                            if (count < N && TryMapBoundedS(z1, _eta, out int c1))
+                                dst[count++] = c1;
                         }
                     }
                 }
@@ -724,7 +722,9 @@ public class MlDsaEngine : ISignatureAlgorithm
         {
             if (z < 15)
             {
-                coeff = 2 - (z % 5);
+                // Branchless z % 5 for 0 <= z < 15: q = floor(z * 205 / 1024)
+                int q5 = (z * 205) >> 10;
+                coeff = 2 - (z - 5 * q5);
                 return true;
             }
         }
@@ -741,25 +741,20 @@ public class MlDsaEngine : ISignatureAlgorithm
         return false;
     }
 
-    private void ExpandMask(ReadOnlySpan<byte> rhoPrimePrime64, int kappa, int[] y)
+    private void ExpandMask(ReadOnlySpan<byte> rhoPrimePrime64, int kappa, Span<int> y)
     {
-        Span<byte> seed = stackalloc byte[66];
-        Span<byte> v = stackalloc byte[ZBytesPerPoly];
-        rhoPrimePrime64.CopyTo(seed.Slice(0, 64));
-
+        Span<byte> vBatch = stackalloc byte[_l * ZBytesPerPoly];
         try
         {
+            KeccakBatched.Shake256Seed66Batch(rhoPrimePrime64, kappa, _l, ZBytesPerPoly, vBatch);
             for (int r = 0; r < _l; r++)
             {
-                BinaryPrimitives.WriteUInt16LittleEndian(seed.Slice(64, 2), (ushort)(kappa + r));
-                KeccakSponge.Shake256(seed, v);
-                UnpackGamma1(v, y.AsSpan(r * N, N));
+                UnpackGamma1(vBatch.Slice(r * ZBytesPerPoly, ZBytesPerPoly), y.Slice(r * N, N));
             }
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(seed);
-            CryptographicOperations.ZeroMemory(v);
+            CryptographicOperations.ZeroMemory(vBatch);
         }
     }
 
@@ -799,16 +794,27 @@ public class MlDsaEngine : ISignatureAlgorithm
         }
     }
 
-    private void MatrixVectorMulNtt(int[] aHat, int[] vHat, int[] wOut)
+    private void MatrixVectorMulNtt(ReadOnlySpan<int> aHat, ReadOnlySpan<int> vHat, Span<int> wOut)
     {
+        if (MlDsaNtt.IsAvx512Supported)
+        {
+            MlDsaNtt.MatrixVectorMulNttAvx512(aHat, vHat, wOut, _k, _l);
+            return;
+        }
+        if (MlDsaNtt.IsAvx2Supported)
+        {
+            MlDsaNtt.MatrixVectorMulNttAvx2(aHat, vHat, wOut, _k, _l);
+            return;
+        }
+
         for (int i = 0; i < _k; i++)
         {
-            Span<int> acc = wOut.AsSpan(i * N, N);
+            Span<int> acc = wOut.Slice(i * N, N);
             acc.Clear();
             for (int j = 0; j < _l; j++)
             {
-                ReadOnlySpan<int> aPoly = aHat.AsSpan(((i * _l) + j) * N, N);
-                ReadOnlySpan<int> vPoly = vHat.AsSpan(j * N, N);
+                ReadOnlySpan<int> aPoly = aHat.Slice(((i * _l) + j) * N, N);
+                ReadOnlySpan<int> vPoly = vHat.Slice(j * N, N);
                 for (int c = 0; c < N; c++)
                 {
                     long prod = (long)aPoly[c] * vPoly[c];
@@ -820,6 +826,17 @@ public class MlDsaEngine : ISignatureAlgorithm
 
     private static void PolyPointwiseMul(ReadOnlySpan<int> a, ReadOnlySpan<int> b, Span<int> dest)
     {
+        if (MlDsaNtt.IsAvx512Supported)
+        {
+            MlDsaNtt.PolyPointwiseMulAvx512(a, b, dest);
+            return;
+        }
+        if (MlDsaNtt.IsAvx2Supported)
+        {
+            MlDsaNtt.PolyPointwiseMulAvx2(a, b, dest);
+            return;
+        }
+
         for (int i = 0; i < N; i++)
         {
             dest[i] = ModQ((long)a[i] * b[i]);
@@ -828,6 +845,17 @@ public class MlDsaEngine : ISignatureAlgorithm
 
     internal static void PolyNtt(Span<int> w)
     {
+        if (MlDsaNtt.IsAvx512Supported)
+        {
+            MlDsaNtt.ForwardNttAvx512(w, s_zetasMont);
+            return;
+        }
+        if (MlDsaNtt.IsAvx2Supported)
+        {
+            MlDsaNtt.ForwardNttAvx2(w, s_zetasMont);
+            return;
+        }
+
         // Convert any negative centered reps into [0, Q-1]
         for (int i = 0; i < N; i++)
         {
@@ -853,6 +881,17 @@ public class MlDsaEngine : ISignatureAlgorithm
 
     internal static void PolyInvNtt(Span<int> w)
     {
+        if (MlDsaNtt.IsAvx512Supported)
+        {
+            MlDsaNtt.InverseNttAvx512(w, s_zetasMont);
+            return;
+        }
+        if (MlDsaNtt.IsAvx2Supported)
+        {
+            MlDsaNtt.InverseNttAvx2(w, s_zetasMont);
+            return;
+        }
+
         int m = N;
         for (int len = 1; len < N; len <<= 1)
         {
@@ -888,6 +927,19 @@ public class MlDsaEngine : ISignatureAlgorithm
         return zetas;
     }
 
+    private static int[] PrecomputeZetasMont(int[] zetas)
+    {
+        int[] zetasMont = new int[256];
+        int halfQ = Q >> 1;
+        for (int k = 0; k < 256; k++)
+        {
+            long v = ((long)zetas[k] << 32) % Q;
+            if (v > halfQ) v -= Q;
+            zetasMont[k] = (int)v;
+        }
+        return zetasMont;
+    }
+
     private static int BitReverse8(int x)
     {
         int r = 0;
@@ -913,51 +965,62 @@ public class MlDsaEngine : ISignatureAlgorithm
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int AbsConstantTime(int x)
+    {
+        int m = x >> 31;
+        return (x ^ m) - m;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ModQ(long x)
     {
-        long r = x % Q;
-        return (int)(r < 0 ? r + Q : r);
+        // Branchless signed Barrett reduction for q = 8,380,417: floor(2^85 / q) = 4,616,193,469,569,370,305
+        const long barrettM = 4_616_193_469_569_370_305L;
+        long q = Math.BigMul(x, barrettM, out _) >> 21;
+        int r = (int)(x - q * Q);
+        r += (r >> 31) & Q;
+        int t = r - Q;
+        return t + ((t >> 31) & Q);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CenterModQ(int r)
     {
         int v = ModQ(r);
-        return v > (Q - 1) / 2 ? v - Q : v;
+        int mask = ((Q - 1) / 2 - v) >> 31;
+        return v - (mask & Q);
     }
 
     private static void Power2Round(int r, out int r1, out int r0)
     {
         int rPlus = ModQ(r);
-        int twoPowD = 1 << D;
-        int half = 1 << (D - 1);
+        const int twoPowD = 1 << D;
+        const int half = 1 << (D - 1);
         int rem = rPlus & (twoPowD - 1);
-        r0 = rem > half ? rem - twoPowD : rem;
+        int mask = (half - rem) >> 31;
+        r0 = rem - (mask & twoPowD);
         r1 = (rPlus - r0) >> D;
     }
 
     private static void Decompose(int r, out int r1, out int r0)
     {
-        int rPlus = ModQ(r);
-        int twoGamma2 = 2 * Gamma2; // 523,776
-        int rem = rPlus % twoGamma2;
-        r0 = rem > Gamma2 ? rem - twoGamma2 : rem;
-        if (rPlus - r0 == Q - 1)
-        {
-            r1 = 0;
-            r0 -= 1;
-        }
-        else
-        {
-            r1 = (rPlus - r0) / twoGamma2;
-        }
+        // Branchless FIPS 204 Decompose for Gamma2 = (Q - 1) / 32 = 261,888
+        int a = ModQ(r);
+        int a1 = (a + 127) >> 7;
+        a1 = (a1 * 1025 + (1 << 21)) >> 22;
+        a1 &= 15;
+        int a0 = a - a1 * (2 * Gamma2);
+        a0 -= (((Q - 1) / 2 - a0) >> 31) & Q;
+        r1 = a1;
+        r0 = a0;
     }
 
     private static int MakeHint(int z, int r)
     {
         Decompose(r, out int r1, out _);
         Decompose(ModQ(r + z), out int v1, out _);
-        return r1 != v1 ? 1 : 0;
+        int diff = r1 ^ v1;
+        return (int)((uint)(diff | -diff) >> 31);
     }
 
     private static int UseHint(int hBit, int r)

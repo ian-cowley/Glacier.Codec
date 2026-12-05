@@ -4,7 +4,7 @@ using System;
 using System.Runtime.CompilerServices;
 
 /// <summary>
-/// Static convenience entry point for BLAKE3 CMT-4 key-committing AEAD encryption and decryption.
+/// Static convenience entry point for BLAKE3 CMT-1 key-committing AEAD encryption and decryption.
 /// </summary>
 public static class CommittingAead
 {
@@ -21,8 +21,7 @@ public static class CommittingAead
         ReadOnlySpan<byte> associatedData = default,
         CommittingAeadAlgorithm algorithm = CommittingAeadAlgorithm.Aes256GcmSiv)
     {
-        using var cipher = new CommittingAeadCipher(key, algorithm);
-        cipher.Encrypt(plaintext, associatedData, nonce, ciphertext, tag);
+        CommittingAeadCipher.EncryptBlock(key, nonce, plaintext, ciphertext, tag, associatedData, algorithm);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -35,7 +34,6 @@ public static class CommittingAead
         ReadOnlySpan<byte> associatedData = default,
         CommittingAeadAlgorithm algorithm = CommittingAeadAlgorithm.Aes256GcmSiv)
     {
-        using var cipher = new CommittingAeadCipher(key, algorithm);
-        return cipher.Decrypt(ciphertext, associatedData, nonce, tag, plaintext);
+        return CommittingAeadCipher.DecryptBlock(key, nonce, ciphertext, tag, plaintext, associatedData, algorithm);
     }
 }

@@ -119,6 +119,26 @@ internal static unsafe class HqcGf2x
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Karatsuba(ulong* o, ulong* a, ulong* b, int size, ulong* stack)
     {
+        if (size == 2 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdqV256)
+        {
+            Vector256<ulong> va = Vector256.Create(a[0], a[1], a[0], a[1]);
+            Vector256<ulong> vb = Vector256.Create(b[0], b[1], b[1], b[0]);
+            Vector256<ulong> p00_01 = Pclmulqdq.V256.CarrylessMultiply(va, vb, 0x00);
+            Vector256<ulong> p11_10 = Pclmulqdq.V256.CarrylessMultiply(va, vb, 0x11);
+            ulong a0b0Lo = p00_01.GetElement(0);
+            ulong a0b0Hi = p00_01.GetElement(1);
+            ulong a0b1Lo = p00_01.GetElement(2);
+            ulong a0b1Hi = p00_01.GetElement(3);
+            ulong a1b1Lo = p11_10.GetElement(0);
+            ulong a1b1Hi = p11_10.GetElement(1);
+            ulong a1b0Lo = p11_10.GetElement(2);
+            ulong a1b0Hi = p11_10.GetElement(3);
+            o[0] = a0b0Lo;
+            o[1] = a0b0Hi ^ a0b1Lo ^ a1b0Lo;
+            o[2] = a1b1Lo ^ a0b1Hi ^ a1b0Hi;
+            o[3] = a1b1Hi;
+            return;
+        }
         if (size == 1)
         {
             BaseMul(o, a[0], b[0]);
@@ -141,11 +161,8 @@ internal static unsafe class HqcGf2x
         Karatsuba(o, a, b, sizeL, stack);
         Karatsuba(tmp2, ah, bh, sizeH, stack);
 
-        for (int i = 0; i < sizeH; i++)
-        {
-            alh[i] = a[i] ^ ah[i];
-            blh[i] = b[i] ^ bh[i];
-        }
+        XorSlice(alh, a, ah, sizeH);
+        XorSlice(blh, b, bh, sizeH);
         if (sizeH < sizeL)
         {
             alh[sizeH] = a[sizeH];
@@ -154,17 +171,56 @@ internal static unsafe class HqcGf2x
 
         Karatsuba(tmp1, alh, blh, sizeL, stack);
 
-        for (int i = 0; i < 2 * sizeL; i++)
+        XorInPlace(tmp1, o, 2 * sizeL);
+        XorInPlace(tmp1, tmp2, 2 * sizeH);
+        XorInPlace(o + sizeL, tmp1, 2 * sizeL);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void XorSlice(ulong* dst, ulong* a, ulong* b, int count)
+    {
+        int i = 0;
+        if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx512F && CpuCapabilities.HasVector512)
         {
-            tmp1[i] ^= o[i];
+            for (; i + 8 <= count; i += 8)
+            {
+                (Vector512.Load(a + i) ^ Vector512.Load(b + i)).Store(dst + i);
+            }
         }
-        for (int i = 0; i < 2 * sizeH; i++)
+        else if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx2 && CpuCapabilities.HasVector256)
         {
-            tmp1[i] ^= tmp2[i];
+            for (; i + 4 <= count; i += 4)
+            {
+                (Vector256.Load(a + i) ^ Vector256.Load(b + i)).Store(dst + i);
+            }
         }
-        for (int i = 0; i < 2 * sizeL; i++)
+        for (; i < count; i++)
         {
-            o[i + sizeL] ^= tmp1[i];
+            dst[i] = a[i] ^ b[i];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void XorInPlace(ulong* dst, ulong* src, int count)
+    {
+        int i = 0;
+        if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx512F && CpuCapabilities.HasVector512)
+        {
+            for (; i + 8 <= count; i += 8)
+            {
+                (Vector512.Load(dst + i) ^ Vector512.Load(src + i)).Store(dst + i);
+            }
+        }
+        else if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAvx2 && CpuCapabilities.HasVector256)
+        {
+            for (; i + 4 <= count; i += 4)
+            {
+                (Vector256.Load(dst + i) ^ Vector256.Load(src + i)).Store(dst + i);
+            }
+        }
+        for (; i < count; i++)
+        {
+            dst[i] ^= src[i];
         }
     }
 

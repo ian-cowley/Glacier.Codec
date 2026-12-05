@@ -39,7 +39,7 @@ public static class EnvelopeConstants
     /// <summary>Key-wrap nonce size in bytes (AES-256-GCM-SIV).</summary>
     public const int WrapNonceSize = 12;
 
-    /// <summary>CMT-4 tag size in bytes (32B commitment || 16B inner AEAD tag).</summary>
+    /// <summary>CMT-1 tag size in bytes (32B commitment || 16B inner AEAD tag).</summary>
     public const int AeadTagSize = CommittingAeadCipher.TagSize; // 48
 
     /// <summary>Per-chunk wire framing overhead in bytes: ChunkFlags (1) + PlaintextLength (4) + Tag (48).</summary>
@@ -96,7 +96,7 @@ public static class EnvelopeConstants
     /// <summary>Hard maximum total <c>"GSIG"</c> trailer length (42 + 65,536 B).</summary>
     public const int MaxSignatureTrailerBytes = SignatureTrailerFixedSize + MaxSignatureBytes; // 65_578
 
-    /// <summary>Default key-committing AEAD cipher (BLAKE3 CMT-4 + RFC 8452 AES-256-GCM-SIV).</summary>
+    /// <summary>Default key-committing AEAD cipher (BLAKE3 CMT-1 + RFC 8452 AES-256-GCM-SIV).</summary>
     public const CommittingAeadAlgorithm DefaultAeadAlgorithm = CommittingAeadAlgorithm.Aes256GcmSiv;
 
     /// <summary>RFC 9106 §4.2 uniform memory floor in KiB (64 MiB).</summary>

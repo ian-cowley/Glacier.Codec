@@ -19,7 +19,14 @@ public enum EnvelopeFlags : ushort
     /// Indicates an embedded post-quantum <c>"GSIG"</c> signature trailer (ML-DSA / SLH-DSA / hybrid)
     /// immediately following the final payload chunk.
     /// </summary>
-    HasSignatureTrailer = 1 << 0
+    HasSignatureTrailer = 1 << 0,
+
+    /// <summary>
+    /// Binds the <c>HeaderMac</c>-covered header bytes (<c>FixedHeader || AllRecipientSlots</c>)
+    /// into the <c>"GSIG"</c> chunk-transcript seed via a DEK-free <c>HeaderDigest</c> (v1.6.0+),
+    /// so DEK-less <c>VerifySignature</c> authenticates all header fields as well as payload chunks.
+    /// </summary>
+    SignatureCoversHeader = 1 << 1
 }
 
 /// <summary>
@@ -120,7 +127,8 @@ public sealed class EnvelopeEncryptionOptions
 
     /// <summary>
     /// Optional post-quantum signing credentials (<c>ML-DSA</c> / <c>SLH-DSA</c> / hybrid).
-    /// When set, sets <see cref="EnvelopeFlags.HasSignatureTrailer"/> and appends an authenticated <c>"GSIG"</c> trailer.
+    /// When set, sets <see cref="EnvelopeFlags.HasSignatureTrailer"/> | <see cref="EnvelopeFlags.SignatureCoversHeader"/>
+    /// and appends an authenticated <c>"GSIG"</c> trailer.
     /// </summary>
     public EnvelopeSigningCredentials? SigningCredentials { get; set; }
 
@@ -129,6 +137,13 @@ public sealed class EnvelopeEncryptionOptions
     /// <c>RotateDataKey</c> / <c>RekeyStream</c> without supplying <see cref="SigningCredentials"/>.
     /// </summary>
     public bool AllowDropSignatureOnRotate { get; set; }
+
+    /// <summary>
+    /// Explicit opt-in required to sign the output of <c>RotateDataKey</c> / <c>RekeyStream</c>
+    /// when the source envelope is unsigned or <see cref="EnvelopeDecryptionOptions.ExpectedSigners"/> is <c>null</c>.
+    /// Prevents a re-key service from accidentally acting as a blind signing oracle.
+    /// </summary>
+    public bool AllowResignUnauthenticatedSource { get; set; }
 
     internal void Validate()
     {
@@ -163,8 +178,14 @@ public sealed class EnvelopeDecryptionOptions
     /// <summary>Maximum accepted total header length in bytes. Defaults to <see cref="EnvelopeConstants.MaxHeaderBytes"/> (4 MiB).</summary>
     public int MaxHeaderBytes { get; set; } = EnvelopeConstants.MaxHeaderBytes;
 
-    /// <summary>Maximum accepted Argon2id passphrase slots per envelope. Defaults to <see cref="EnvelopeConstants.MaxArgon2idSlots"/> (8).</summary>
-    public int MaxArgon2idSlots { get; set; } = EnvelopeConstants.MaxArgon2idSlots;
+    /// <summary>Maximum accepted Argon2id passphrase slots per envelope. Defaults to 4 (wire spec ceiling 8).</summary>
+    public int MaxArgon2idSlots { get; set; } = 4;
+
+    /// <summary>
+    /// Cumulative per-decrypt Argon2id work budget measured as <c>sum(MemoryKb * Iterations)</c> across attempted derivations.
+    /// Defaults to <c>524,288 * 16</c> (<c>8,388,608</c> KiB·iterations).
+    /// </summary>
+    public long MaxTotalArgon2idWorkKbIterations { get; set; } = (long)EnvelopeConstants.DefaultMaxArgon2idMemoryKb * EnvelopeConstants.DefaultMaxArgon2idIterations;
 
     /// <summary>
     /// Maximum accepted Argon2id memory in KiB during decryption. Defaults to 512 MiB.
@@ -201,6 +222,28 @@ public sealed class EnvelopeDecryptionOptions
     /// </summary>
     public bool AllowUnverifiedSignatureTrailer { get; set; }
 
+    /// <summary>
+    /// When <c>true</c>, streaming decryption buffers plaintext internally until the <c>"GSIG"</c> trailer verifies cleanly
+    /// before writing any plaintext bytes to the caller's destination stream.
+    /// </summary>
+    public bool RequireSignatureBeforeRelease { get; set; }
+
+    /// <summary>
+    /// Creates strict decryption options requiring an authenticated <c>"GSIG"</c> signature from
+    /// <paramref name="expectedSigners"/> and buffering streamed plaintext until signature verification completes.
+    /// </summary>
+    public static EnvelopeDecryptionOptions CreateStrictSigned(EnvelopeVerifierSet expectedSigners)
+    {
+        ArgumentNullException.ThrowIfNull(expectedSigners);
+        expectedSigners.ThrowIfDisposed();
+        return new EnvelopeDecryptionOptions
+        {
+            ExpectedSigners = expectedSigners,
+            RequireSignature = true,
+            RequireSignatureBeforeRelease = true
+        };
+    }
+
     internal void Validate()
     {
         if (MaxChunkSize < EnvelopeConstants.MinChunkSize || MaxChunkSize > EnvelopeConstants.MaxChunkSize)
@@ -217,6 +260,8 @@ public sealed class EnvelopeDecryptionOptions
             throw new ArgumentOutOfRangeException(nameof(MaxArgon2idIterations), MaxArgon2idIterations, "MaxArgon2idIterations out of specification bounds.");
         if (MaxArgon2idParallelism < 1 || MaxArgon2idParallelism > EnvelopeConstants.MaxArgon2idParallelism)
             throw new ArgumentOutOfRangeException(nameof(MaxArgon2idParallelism), MaxArgon2idParallelism, "MaxArgon2idParallelism out of specification bounds.");
+        if (MaxTotalArgon2idWorkKbIterations < 1)
+            throw new ArgumentOutOfRangeException(nameof(MaxTotalArgon2idWorkKbIterations), MaxTotalArgon2idWorkKbIterations, "MaxTotalArgon2idWorkKbIterations must be positive.");
 
         ExpectedSigners?.ThrowIfDisposed();
     }
@@ -317,7 +362,7 @@ public sealed class EnvelopeSigningCredentials : IDisposable
 {
     private readonly byte[] _publicKey;
     private readonly SecureMemory _secretKey;
-    private bool _disposed;
+    private int _disposed;
 
     /// <summary>Post-quantum signature algorithm identifier.</summary>
     public SignatureAlgorithm Algorithm { get; }
@@ -340,6 +385,12 @@ public sealed class EnvelopeSigningCredentials : IDisposable
             ThrowIfDisposed();
             return _secretKey.ReadOnlySpan;
         }
+    }
+
+    internal SecureMemoryLease AcquireSecretKeyLease()
+    {
+        ThrowIfDisposed();
+        return _secretKey.AcquireLease();
     }
 
     /// <summary>Initializes signing credentials from a <see cref="SignatureKeyPair"/>, defensively copying keys into unmanaged <see cref="SecureMemory"/>.</summary>
@@ -378,14 +429,13 @@ public sealed class EnvelopeSigningCredentials : IDisposable
         secretKey.CopyTo(_secretKey.Span);
     }
 
-    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     /// <summary>Deterministically wipes secret key material from unmanaged memory.</summary>
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _disposed = true;
             _secretKey.Dispose();
         }
     }
@@ -410,25 +460,34 @@ public sealed class EnvelopeVerifierSet : IDisposable
         }
     }
 
+    private readonly Lock _sync = new();
     private readonly List<TrustedSigner> _signers = new();
     private bool _disposed;
 
     /// <summary>Total number of configured trusted signers.</summary>
-    public int Count => _signers.Count;
-
-    internal IReadOnlyList<TrustedSigner> Signers
+    public int Count
     {
         get
         {
-            ThrowIfDisposed();
-            return _signers;
+            lock (_sync)
+            {
+                return _signers.Count;
+            }
+        }
+    }
+
+    internal TrustedSigner[] SnapshotSigners()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _signers.ToArray();
         }
     }
 
     /// <summary>Adds a trusted PQC/hybrid sender public key.</summary>
     public EnvelopeVerifierSet AddSigner(SignatureAlgorithm algorithm, ReadOnlySpan<byte> publicKey)
     {
-        ThrowIfDisposed();
         if (algorithm == SignatureAlgorithm.CustomHybrid || !SignatureFactory.TryCreate(algorithm, out ISignatureAlgorithm? engine))
         {
             throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, $"Unsupported or custom signature algorithm: {algorithm}.");
@@ -439,7 +498,12 @@ public sealed class EnvelopeVerifierSet : IDisposable
             throw new ArgumentException($"Public key for {engine.AlgorithmName} must be exactly {engine.PublicKeySizeInBytes} bytes (received {publicKey.Length}).", nameof(publicKey));
         }
 
-        _signers.Add(new TrustedSigner(algorithm, engine, publicKey.ToArray()));
+        byte[] pkCopy = publicKey.ToArray();
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _signers.Add(new TrustedSigner(algorithm, engine, pkCopy));
+        }
         return this;
     }
 
@@ -447,15 +511,24 @@ public sealed class EnvelopeVerifierSet : IDisposable
     public EnvelopeVerifierSet AddSigner(in SignatureKeyPair keyPair)
         => AddSigner(keyPair.Algorithm, keyPair.PublicKey);
 
-    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+    internal void ThrowIfDisposed()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+    }
 
     /// <summary>Clears trusted signer entries.</summary>
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_sync)
         {
-            _disposed = true;
-            _signers.Clear();
+            if (!_disposed)
+            {
+                _disposed = true;
+                _signers.Clear();
+            }
         }
     }
 }

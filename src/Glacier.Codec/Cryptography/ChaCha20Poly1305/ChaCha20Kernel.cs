@@ -18,19 +18,24 @@ internal static class ChaCha20Kernel
         Span<byte> tag,
         ReadOnlySpan<byte> associatedData)
     {
-        // 1. Generate one-time Poly1305 key from ChaCha20 block 0
         Span<byte> block0 = stackalloc byte[64];
-        ChaCha20Cipher.GenerateBlock(key, 0, nonce, block0);
-        ReadOnlySpan<byte> polyKey = block0.Slice(0, 32);
+        try
+        {
+            // 1. Generate one-time Poly1305 key from ChaCha20 block 0
+            ChaCha20Cipher.GenerateBlock(key, 0, nonce, block0);
+            ReadOnlySpan<byte> polyKey = block0.Slice(0, 32);
 
-        // 2. Encrypt plaintext starting with block counter = 1
-        ChaCha20Cipher.Crypt(key, nonce, 1, plaintext, ciphertext.Slice(0, plaintext.Length));
+            // 2. Encrypt plaintext starting with block counter = 1
+            ChaCha20Cipher.Crypt(key, nonce, 1, plaintext, ciphertext.Slice(0, plaintext.Length));
 
-        // 3. Compute Poly1305 MAC over AAD || Pad16 || Ciphertext || Pad16 || Length Trailer
-        ComputeAeadTag(polyKey, associatedData, ciphertext.Slice(0, plaintext.Length), tag);
-
-        // 4. Zero-wipe sensitive one-time key block
-        CryptographicOperations.ZeroMemory(block0);
+            // 3. Compute Poly1305 MAC over AAD || Pad16 || Ciphertext || Pad16 || Length Trailer
+            ComputeAeadTag(polyKey, associatedData, ciphertext.Slice(0, plaintext.Length), tag);
+        }
+        finally
+        {
+            // 4. Zero-wipe sensitive one-time key block
+            CryptographicOperations.ZeroMemory(block0);
+        }
     }
 
     public static bool Decrypt(
@@ -41,27 +46,33 @@ internal static class ChaCha20Kernel
         Span<byte> plaintext,
         ReadOnlySpan<byte> associatedData)
     {
-        // 1. Generate one-time Poly1305 key from ChaCha20 block 0
         Span<byte> block0 = stackalloc byte[64];
-        ChaCha20Cipher.GenerateBlock(key, 0, nonce, block0);
-        ReadOnlySpan<byte> polyKey = block0.Slice(0, 32);
-
-        // 2. Compute tag over AAD and Ciphertext and verify in constant time
         Span<byte> computedTag = stackalloc byte[16];
-        ComputeAeadTag(polyKey, associatedData, ciphertext, computedTag);
-
-        CryptographicOperations.ZeroMemory(block0);
-
-        bool isValid = CryptographicOperations.FixedTimeEquals(computedTag, expectedTag.Slice(0, 16));
-        if (!isValid)
+        try
         {
-            CryptographicOperations.ZeroMemory(plaintext.Slice(0, ciphertext.Length));
-            return false;
-        }
+            // 1. Generate one-time Poly1305 key from ChaCha20 block 0
+            ChaCha20Cipher.GenerateBlock(key, 0, nonce, block0);
+            ReadOnlySpan<byte> polyKey = block0.Slice(0, 32);
 
-        // 3. Decrypt ciphertext starting with block counter = 1
-        ChaCha20Cipher.Crypt(key, nonce, 1, ciphertext, plaintext.Slice(0, ciphertext.Length));
-        return true;
+            // 2. Compute tag over AAD and Ciphertext and verify in constant time
+            ComputeAeadTag(polyKey, associatedData, ciphertext, computedTag);
+
+            bool isValid = CryptographicOperations.FixedTimeEquals(computedTag, expectedTag.Slice(0, 16));
+            if (!isValid)
+            {
+                CryptographicOperations.ZeroMemory(plaintext.Slice(0, ciphertext.Length));
+                return false;
+            }
+
+            // 3. Decrypt ciphertext starting with block counter = 1
+            ChaCha20Cipher.Crypt(key, nonce, 1, ciphertext, plaintext.Slice(0, ciphertext.Length));
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(block0);
+            CryptographicOperations.ZeroMemory(computedTag);
+        }
     }
 
     private static void ComputeAeadTag(
@@ -90,6 +101,7 @@ internal static class ChaCha20Kernel
             ulong m0 = BinaryPrimitives.ReadUInt64LittleEndian(partialAad.Slice(0, 8));
             ulong m1 = BinaryPrimitives.ReadUInt64LittleEndian(partialAad.Slice(8, 8));
             Poly1305Kernel.ProcessBlock(ref h0, ref h1, ref h2, m0, m1, padBit: 1, r0, r1, s1);
+            CryptographicOperations.ZeroMemory(partialAad);
         }
 
         // 2. Process Ciphertext (padded to 16-byte boundary)
@@ -108,6 +120,7 @@ internal static class ChaCha20Kernel
             ulong m0 = BinaryPrimitives.ReadUInt64LittleEndian(partialCt.Slice(0, 8));
             ulong m1 = BinaryPrimitives.ReadUInt64LittleEndian(partialCt.Slice(8, 8));
             Poly1305Kernel.ProcessBlock(ref h0, ref h1, ref h2, m0, m1, padBit: 1, r0, r1, s1);
+            CryptographicOperations.ZeroMemory(partialCt);
         }
 
         // 3. Process Length Trailer (64-bit LE len(AAD) || 64-bit LE len(Ciphertext))

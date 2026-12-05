@@ -33,7 +33,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
     private byte _blocksCompressed;
     private byte _cvStackDepth;
     private Blake3Flags _flags;
-    private bool _disposed;
+    private int _disposed;
 
     public int HashSizeInBytes => Blake3Constants.DefaultHashSize;
 
@@ -60,7 +60,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
                 k[i] = BinaryPrimitives.ReadUInt32LittleEndian(key.Slice(i * 4, 4));
         }
 
-        _flags |= Blake3Flags.KeyedHash;
+        _flags = Blake3Flags.KeyedHash;
         Reset();
     }
 
@@ -107,7 +107,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
                                 Blake3KernelAvx512.Hash16Chunks(pData + chunkOffset, _chunkCounter, k, (uint)_flags, pCvs);
                                 for (int c = 0; c < 16; c++)
                                 {
-                                    Buffer.MemoryCopy(pCvs + (c * 32), cv, 32, 32);
+                                    ReadCvWords(pCvs + (c * 32), cv);
                                     _chunkCounter++;
                                     PushChunkCvToStack();
                                 }
@@ -128,7 +128,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
                                 Blake3KernelAvx2.Hash8Chunks(pData + chunkOffset, _chunkCounter, k, (uint)_flags, pCvs);
                                 for (int c = 0; c < 8; c++)
                                 {
-                                    Buffer.MemoryCopy(pCvs + (c * 32), cv, 32, 32);
+                                    ReadCvWords(pCvs + (c * 32), cv);
                                     _chunkCounter++;
                                     PushChunkCvToStack();
                                 }
@@ -177,37 +177,73 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WriteCvBytes(uint* src, byte* dst)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            Buffer.MemoryCopy(src, dst, 32, 32);
+            return;
+        }
+
+        for (int i = 0; i < 8; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst + (i * 4), 4), src[i]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ReadCvWords(byte* src, uint* dst)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            Buffer.MemoryCopy(src, dst, 32, 32);
+            return;
+        }
+
+        for (int i = 0; i < 8; i++)
+        {
+            dst[i] = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(src + (i * 4), 4));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void PushCvAndMerge(
+        uint* cvStack, ref int stackDepth, uint* key, uint flags, uint* currentCv, byte* parentBlock, ulong totalChunks)
+    {
+        while ((totalChunks & 1) == 0 && stackDepth > 0)
+        {
+            stackDepth--;
+            WriteCvBytes(cvStack + (stackDepth * 8), parentBlock);
+            WriteCvBytes(currentCv, parentBlock + 32);
+            Blake3KernelScalar.CompressBlock(key, parentBlock, 0, 64, flags | (uint)Blake3Flags.Parent, currentCv);
+            totalChunks >>= 1;
+        }
+
+        Buffer.MemoryCopy(currentCv, cvStack + (stackDepth * 8), 32, 32);
+        stackDepth++;
+    }
+
     private void PushChunkCvToStack()
     {
-        ulong totalChunks = _chunkCounter;
         Span<uint> currentCv = stackalloc uint[8];
-        fixed (uint* cv = _chunkCv.Data)
-            for (int i = 0; i < 8; i++) currentCv[i] = cv[i];
-
-        fixed (uint* stack = _cvStack.Data)
-        fixed (uint* key = _key.Data)
+        Span<byte> parentBlock = stackalloc byte[64];
+        try
         {
-            Span<byte> parentBlock = stackalloc byte[64];
-            while ((totalChunks & 1) == 0 && _cvStackDepth > 0)
+            fixed (uint* cv = _chunkCv.Data, stack = _cvStack.Data, key = _key.Data, cCv = currentCv)
+            fixed (byte* pBlock = parentBlock)
             {
-                _cvStackDepth--;
-                uint* leftCv = stack + (_cvStackDepth * 8);
-                fixed (byte* pBlock = parentBlock)
-                {
-                    Buffer.MemoryCopy(leftCv, pBlock, 32, 32);
-                    fixed (uint* cCv = currentCv)
-                    {
-                        Buffer.MemoryCopy(cCv, pBlock + 32, 32, 32);
-                        Blake3KernelScalar.CompressBlock(key, pBlock, 0, 64, (uint)_flags | (uint)Blake3Flags.Parent, cCv);
-                    }
-                }
-                totalChunks >>= 1;
+                for (int i = 0; i < 8; i++) cCv[i] = cv[i];
+                int depth = _cvStackDepth;
+                PushCvAndMerge(stack, ref depth, key, (uint)_flags, cCv, pBlock, _chunkCounter);
+                _cvStackDepth = (byte)depth;
             }
-
-            fixed (uint* cCv = currentCv)
-                Buffer.MemoryCopy(cCv, stack + (_cvStackDepth * 8), 32, 32);
         }
-        _cvStackDepth++;
+        finally
+        {
+            CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(currentCv));
+            CryptographicOperations.ZeroMemory(parentBlock);
+        }
     }
 
     public void GetCurrentHash(Span<byte> destination) => FinalizeSeek(0, destination);
@@ -223,49 +259,56 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
         ThrowIfDisposed();
         if (destination.Length == 0) return;
 
-        fixed (uint* cv = _chunkCv.Data)
-        fixed (byte* block = _blockBuffer.Data)
-        fixed (uint* key = _key.Data)
-        fixed (uint* stack = _cvStack.Data)
+        Span<uint> currentCv = stackalloc uint[8];
+        Span<byte> parentBlock = stackalloc byte[64];
+        try
         {
-            if (_cvStackDepth == 0)
+            fixed (uint* cv = _chunkCv.Data)
+            fixed (byte* block = _blockBuffer.Data)
+            fixed (uint* key = _key.Data)
+            fixed (uint* stack = _cvStack.Data)
             {
-                uint flags = (uint)_flags | (uint)(Blake3Flags.ChunkEnd | Blake3Flags.Root);
-                if (_blocksCompressed == 0) flags |= (uint)Blake3Flags.ChunkStart;
-                EmitRootOutput(cv, block, _chunkCounter, _blockLength, flags, seekOffset, destination);
-                return;
-            }
-
-            uint tailFlags = (uint)_flags | (uint)Blake3Flags.ChunkEnd;
-            if (_blocksCompressed == 0) tailFlags |= (uint)Blake3Flags.ChunkStart;
-
-            Span<uint> currentCv = stackalloc uint[8];
-            fixed (uint* cCv = currentCv)
-                Blake3KernelScalar.CompressBlock(cv, block, _chunkCounter, _blockLength, tailFlags, cCv);
-
-            Span<byte> parentBlock = stackalloc byte[64];
-            for (int i = _cvStackDepth - 1; i >= 0; i--)
-            {
-                bool isRoot = (i == 0);
-                uint pFlags = (uint)_flags | (uint)Blake3Flags.Parent | (isRoot ? (uint)Blake3Flags.Root : 0);
-
-                uint* leftCv = stack + (i * 8);
-                fixed (byte* pBlock = parentBlock)
+                if (_cvStackDepth == 0)
                 {
-                    Buffer.MemoryCopy(leftCv, pBlock, 32, 32);
-                    fixed (uint* cCv = currentCv)
-                        Buffer.MemoryCopy(cCv, pBlock + 32, 32, 32);
+                    uint flags = (uint)_flags | (uint)(Blake3Flags.ChunkEnd | Blake3Flags.Root);
+                    if (_blocksCompressed == 0) flags |= (uint)Blake3Flags.ChunkStart;
+                    EmitRootOutput(cv, block, _chunkCounter, _blockLength, flags, seekOffset, destination);
+                    return;
+                }
 
-                    if (isRoot)
+                uint tailFlags = (uint)_flags | (uint)Blake3Flags.ChunkEnd;
+                if (_blocksCompressed == 0) tailFlags |= (uint)Blake3Flags.ChunkStart;
+
+                fixed (uint* cCv = currentCv)
+                    Blake3KernelScalar.CompressBlock(cv, block, _chunkCounter, _blockLength, tailFlags, cCv);
+
+                for (int i = _cvStackDepth - 1; i >= 0; i--)
+                {
+                    bool isRoot = (i == 0);
+                    uint pFlags = (uint)_flags | (uint)Blake3Flags.Parent | (isRoot ? (uint)Blake3Flags.Root : 0);
+
+                    uint* leftCv = stack + (i * 8);
+                    fixed (byte* pBlock = parentBlock)
+                    fixed (uint* cCv = currentCv)
                     {
-                        EmitRootOutput(key, pBlock, 0, 64, pFlags, seekOffset, destination);
-                        return;
-                    }
+                        WriteCvBytes(leftCv, pBlock);
+                        WriteCvBytes(cCv, pBlock + 32);
 
-                    fixed (uint* cCv = currentCv)
+                        if (isRoot)
+                        {
+                            EmitRootOutput(key, pBlock, 0, 64, pFlags, seekOffset, destination);
+                            return;
+                        }
+
                         Blake3KernelScalar.CompressBlock(key, pBlock, 0, 64, pFlags, cCv);
+                    }
                 }
             }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(currentCv));
+            CryptographicOperations.ZeroMemory(parentBlock);
         }
     }
 
@@ -276,19 +319,25 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
         int blockOffset = (int)(seekOffset % 64);
         int destOffset = 0;
         Span<byte> outputBlock = stackalloc byte[64];
-
-        while (destOffset < destination.Length)
+        try
         {
-            fixed (byte* ob = outputBlock)
-                Blake3KernelScalar.CompressBlock64(cv, block, counter + blockIndex, blockLen, flags, ob);
+            while (destOffset < destination.Length)
+            {
+                fixed (byte* ob = outputBlock)
+                    Blake3KernelScalar.CompressBlock64(cv, block, counter + blockIndex, blockLen, flags, ob);
 
-            int available = 64 - blockOffset;
-            int toCopy = Math.Min(available, destination.Length - destOffset);
-            outputBlock.Slice(blockOffset, toCopy).CopyTo(destination.Slice(destOffset, toCopy));
+                int available = 64 - blockOffset;
+                int toCopy = Math.Min(available, destination.Length - destOffset);
+                outputBlock.Slice(blockOffset, toCopy).CopyTo(destination.Slice(destOffset, toCopy));
 
-            destOffset += toCopy;
-            blockOffset = 0;
-            blockIndex++;
+                destOffset += toCopy;
+                blockOffset = 0;
+                blockIndex++;
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(outputBlock);
         }
     }
 
@@ -301,18 +350,25 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
         ReadOnlySpan<byte> ctxBytes = ctxStack.Slice(0, written);
 
         Span<byte> contextKey = stackalloc byte[Blake3Constants.KeySize];
-        fixed (uint* iv = Blake3Constants.IV)
-            HashInternal(iv, ctxBytes, (uint)Blake3Flags.DeriveKeyContext, 0, contextKey);
+        try
+        {
+            fixed (uint* iv = Blake3Constants.IV)
+                HashInternal(iv, ctxBytes, (uint)Blake3Flags.DeriveKeyContext, 0, contextKey);
 
-        var kdfHasher = new Blake3Hasher(contextKey);
-        kdfHasher._flags = Blake3Flags.DeriveKeyMaterial;
-        return kdfHasher;
+            var kdfHasher = new Blake3Hasher(contextKey);
+            kdfHasher._flags = Blake3Flags.DeriveKeyMaterial;
+            return kdfHasher;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(contextKey);
+        }
     }
 
     /// <summary>
     /// Computes the BLAKE3 hash of <paramref name="input"/> into <paramref name="destination"/>.
     /// Guaranteed strictly ZERO heap allocations in steady-state one-shot hashing.
-    /// Workloads &gt;= 1 MB automatically route to multi-threaded parallel tree reduction.
+    /// Workloads &gt;= 4 MB automatically route to multi-threaded parallel tree reduction.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Hash(ReadOnlySpan<byte> input, Span<byte> destination)
@@ -321,7 +377,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
             throw new ArgumentException("Destination span must be at least 32 bytes.", nameof(destination));
 
         ExecutionTarget target = HardwareArbiter.RouteWorkload(input.Length, gpuAvailable: false);
-        if ((target is ExecutionTarget.CpuParallelPool or ExecutionTarget.GpuCompute) && input.Length >= 1024 * 1024 && Environment.ProcessorCount > 1)
+        if ((target is ExecutionTarget.CpuParallelPool or ExecutionTarget.GpuCompute) && input.Length >= 4 * 1024 * 1024 && Environment.ProcessorCount > 1)
         {
             HashParallel(input, destination);
             return;
@@ -334,7 +390,7 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
     /// <summary>
     /// Computes the keyed BLAKE3 MAC of <paramref name="input"/> using <paramref name="key"/>.
     /// Strictly zero heap allocations in steady-state.
-    /// Workloads &gt;= 1 MB automatically route to multi-threaded parallel tree reduction.
+    /// Workloads &gt;= 4 MB automatically route to multi-threaded parallel tree reduction.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void HashKeyed(ReadOnlySpan<byte> input, ReadOnlySpan<byte> key, Span<byte> destination)
@@ -345,19 +401,27 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
             throw new ArgumentException($"BLAKE3 key must be exactly {Blake3Constants.KeySize} bytes.", nameof(key));
 
         Span<uint> keyWords = stackalloc uint[8];
-        for (int i = 0; i < 8; i++)
-            keyWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(key.Slice(i * 4, 4));
-
-        fixed (uint* pKey = keyWords)
+        try
         {
-            ExecutionTarget target = HardwareArbiter.RouteWorkload(input.Length, gpuAvailable: false);
-            if ((target is ExecutionTarget.CpuParallelPool or ExecutionTarget.GpuCompute) && input.Length >= 1024 * 1024 && Environment.ProcessorCount > 1)
-            {
-                HashParallelCore(pKey, input, (uint)Blake3Flags.KeyedHash, destination);
-                return;
-            }
+            for (int i = 0; i < 8; i++)
+                keyWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(key.Slice(i * 4, 4));
 
-            HashInternal(pKey, input, (uint)Blake3Flags.KeyedHash, 0, destination);
+            fixed (uint* pKey = keyWords)
+            {
+                ExecutionTarget target = HardwareArbiter.RouteWorkload(input.Length, gpuAvailable: false);
+                if ((target is ExecutionTarget.CpuParallelPool or ExecutionTarget.GpuCompute) && input.Length >= 4 * 1024 * 1024 && Environment.ProcessorCount > 1)
+                {
+                    HashParallelCore(pKey, input, (uint)Blake3Flags.KeyedHash, destination);
+                    return;
+                }
+
+                HashInternal(pKey, input, (uint)Blake3Flags.KeyedHash, 0, destination);
+            }
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(keyWords));
         }
     }
 
@@ -376,45 +440,48 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
     private static void HashSingleChunkStack(
         uint* key, ReadOnlySpan<byte> input, uint flags, ulong seekOffset, Span<byte> destination)
     {
-        fixed (byte* pInput = input)
+        Span<uint> runningCv = stackalloc uint[8];
+        Span<byte> blockBuf = stackalloc byte[64];
+        try
         {
-            Span<uint> runningCv = stackalloc uint[8];
-            for (int i = 0; i < 8; i++) runningCv[i] = key[i];
-
-            int totalLen = input.Length;
-            int numBlocks = Math.Max(1, (totalLen + 63) / 64);
-
+            fixed (byte* pInput = input, pBuf = blockBuf)
             fixed (uint* pCv = runningCv)
             {
-                Span<byte> blockBuf = stackalloc byte[64];
-                fixed (byte* pBuf = blockBuf)
+                for (int i = 0; i < 8; i++) runningCv[i] = key[i];
+
+                int totalLen = input.Length;
+                int numBlocks = Math.Max(1, (totalLen + 63) / 64);
+
+                for (int b = 0; b < numBlocks; b++)
                 {
-                    for (int b = 0; b < numBlocks; b++)
+                    int blockOffset = b * 64;
+                    int blockLen = Math.Min(64, totalLen - blockOffset);
+
+                    uint blockFlags = flags;
+                    if (b == 0) blockFlags |= (uint)Blake3Flags.ChunkStart;
+                    if (b == numBlocks - 1) blockFlags |= (uint)(Blake3Flags.ChunkEnd | Blake3Flags.Root);
+
+                    byte* blockPtr = blockLen == 64 ? pInput + blockOffset : pBuf;
+                    if (blockLen < 64)
                     {
-                        int blockOffset = b * 64;
-                        int blockLen = Math.Min(64, totalLen - blockOffset);
-
-                        uint blockFlags = flags;
-                        if (b == 0) blockFlags |= (uint)Blake3Flags.ChunkStart;
-                        if (b == numBlocks - 1) blockFlags |= (uint)(Blake3Flags.ChunkEnd | Blake3Flags.Root);
-
-                        byte* blockPtr = blockLen == 64 ? pInput + blockOffset : pBuf;
-                        if (blockLen < 64)
-                        {
-                            blockBuf.Clear();
-                            if (blockLen > 0) Buffer.MemoryCopy(pInput + blockOffset, pBuf, 64, blockLen);
-                        }
-
-                        if (b == numBlocks - 1)
-                        {
-                            EmitRootOutput(pCv, blockPtr, 0, (uint)blockLen, blockFlags, seekOffset, destination);
-                            return;
-                        }
-
-                        Blake3KernelScalar.CompressBlock(pCv, blockPtr, 0, (uint)blockLen, blockFlags, pCv);
+                        blockBuf.Clear();
+                        if (blockLen > 0) Buffer.MemoryCopy(pInput + blockOffset, pBuf, 64, blockLen);
                     }
+
+                    if (b == numBlocks - 1)
+                    {
+                        EmitRootOutput(pCv, blockPtr, 0, (uint)blockLen, blockFlags, seekOffset, destination);
+                        return;
+                    }
+
+                    Blake3KernelScalar.CompressBlock(pCv, blockPtr, 0, (uint)blockLen, blockFlags, pCv);
                 }
             }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(runningCv));
+            CryptographicOperations.ZeroMemory(blockBuf);
         }
     }
 
@@ -425,83 +492,128 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
         Span<uint> currentCv = stackalloc uint[8];
         Span<byte> parentBlock = stackalloc byte[64];
         Span<byte> blockBuf = stackalloc byte[64];
-
-        fixed (uint* pStack = cvStack, pCur = currentCv)
-        fixed (byte* pParent = parentBlock, pBuf = blockBuf, pInput = input)
+        try
         {
-            int stackDepth = 0;
-            ulong chunkCounter = 0;
-            int fullChunks = input.Length / Blake3Constants.ChunkSize;
-            int remainingBytes = input.Length % Blake3Constants.ChunkSize;
-
-            for (int c = 0; c < fullChunks; c++)
+            fixed (uint* pStack = cvStack, pCur = currentCv)
+            fixed (byte* pParent = parentBlock, pBuf = blockBuf, pInput = input)
             {
-                if (c == fullChunks - 1 && remainingBytes == 0) break;
+                int stackDepth = 0;
+                int safeFullChunks = (input.Length - 1) / Blake3Constants.ChunkSize;
+                int c = 0;
 
-                byte* chunk = pInput + (c * Blake3Constants.ChunkSize);
+                if (Blake3KernelAvx512.IsSupported && safeFullChunks >= 16)
+                {
+                    Span<byte> outCvs16 = stackalloc byte[16 * 32];
+                    try
+                    {
+                        fixed (byte* pCvs = outCvs16)
+                        {
+                            while (c + 16 <= safeFullChunks)
+                            {
+                                Blake3KernelAvx512.Hash16Chunks(pInput + ((long)c * Blake3Constants.ChunkSize), (ulong)c, key, flags, pCvs);
+                                for (int k = 0; k < 16; k++)
+                                {
+                                    ReadCvWords(pCvs + (k * 32), pCur);
+                                    c++;
+                                    PushCvAndMerge(pStack, ref stackDepth, key, flags, pCur, pParent, (ulong)c);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(outCvs16);
+                    }
+                }
+
+                if (Blake3KernelAvx2.IsSupported && (safeFullChunks - c) >= 8)
+                {
+                    Span<byte> outCvs8 = stackalloc byte[8 * 32];
+                    try
+                    {
+                        fixed (byte* pCvs = outCvs8)
+                        {
+                            while (c + 8 <= safeFullChunks)
+                            {
+                                Blake3KernelAvx2.Hash8Chunks(pInput + ((long)c * Blake3Constants.ChunkSize), (ulong)c, key, flags, pCvs);
+                                for (int k = 0; k < 8; k++)
+                                {
+                                    ReadCvWords(pCvs + (k * 32), pCur);
+                                    c++;
+                                    PushCvAndMerge(pStack, ref stackDepth, key, flags, pCur, pParent, (ulong)c);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(outCvs8);
+                    }
+                }
+
+                for (; c < safeFullChunks; c++)
+                {
+                    byte* chunk = pInput + ((long)c * Blake3Constants.ChunkSize);
+                    for (int i = 0; i < 8; i++) pCur[i] = key[i];
+
+                    for (int b = 0; b < 16; b++)
+                    {
+                        uint bFlags = flags;
+                        if (b == 0) bFlags |= (uint)Blake3Flags.ChunkStart;
+                        if (b == 15) bFlags |= (uint)Blake3Flags.ChunkEnd;
+                        Blake3KernelScalar.CompressBlock(pCur, chunk + (b * 64), (ulong)c, 64, bFlags, pCur);
+                    }
+
+                    PushCvAndMerge(pStack, ref stackDepth, key, flags, pCur, pParent, (ulong)(c + 1));
+                }
+
+                int finalChunkIdx = safeFullChunks;
+                int finalChunkOffset = finalChunkIdx * Blake3Constants.ChunkSize;
+                int finalChunkLen = input.Length - finalChunkOffset;
+
+                byte* finalChunk = pInput + finalChunkOffset;
                 for (int i = 0; i < 8; i++) pCur[i] = key[i];
 
-                for (int b = 0; b < 16; b++)
+                int numBlocks = Math.Max(1, (finalChunkLen + 63) / 64);
+                for (int b = 0; b < numBlocks; b++)
                 {
+                    int blockOffset = b * 64;
+                    int blockLen = Math.Min(64, finalChunkLen - blockOffset);
                     uint bFlags = flags;
                     if (b == 0) bFlags |= (uint)Blake3Flags.ChunkStart;
-                    if (b == 15) bFlags |= (uint)Blake3Flags.ChunkEnd;
-                    Blake3KernelScalar.CompressBlock(pCur, chunk + (b * 64), (ulong)c, 64, bFlags, pCur);
+                    if (b == numBlocks - 1) bFlags |= (uint)Blake3Flags.ChunkEnd;
+
+                    byte* blockPtr = blockLen == 64 ? finalChunk + blockOffset : pBuf;
+                    if (blockLen < 64)
+                    {
+                        blockBuf.Clear();
+                        Buffer.MemoryCopy(finalChunk + blockOffset, pBuf, 64, blockLen);
+                    }
+                    Blake3KernelScalar.CompressBlock(pCur, blockPtr, (ulong)finalChunkIdx, (uint)blockLen, bFlags, pCur);
                 }
 
-                chunkCounter++;
-                ulong totalChunks = chunkCounter;
-                while ((totalChunks & 1) == 0 && stackDepth > 0)
+                for (int i = stackDepth - 1; i >= 0; i--)
                 {
-                    stackDepth--;
-                    Buffer.MemoryCopy(pStack + (stackDepth * 8), pParent, 32, 32);
-                    Buffer.MemoryCopy(pCur, pParent + 32, 32, 32);
-                    Blake3KernelScalar.CompressBlock(key, pParent, 0, 64, flags | (uint)Blake3Flags.Parent, pCur);
-                    totalChunks >>= 1;
+                    bool isRoot = (i == 0);
+                    uint pFlags = flags | (uint)Blake3Flags.Parent | (isRoot ? (uint)Blake3Flags.Root : 0);
+                    WriteCvBytes(pStack + (i * 8), pParent);
+                    WriteCvBytes(pCur, pParent + 32);
+
+                    if (isRoot)
+                    {
+                        EmitRootOutput(key, pParent, 0, 64, pFlags, seekOffset, destination);
+                        return;
+                    }
+                    Blake3KernelScalar.CompressBlock(key, pParent, 0, 64, pFlags, pCur);
                 }
-                Buffer.MemoryCopy(pCur, pStack + (stackDepth * 8), 32, 32);
-                stackDepth++;
             }
-
-            int finalChunkIdx = remainingBytes == 0 ? fullChunks - 1 : fullChunks;
-            int finalChunkOffset = finalChunkIdx * Blake3Constants.ChunkSize;
-            int finalChunkLen = remainingBytes == 0 ? Blake3Constants.ChunkSize : remainingBytes;
-
-            byte* finalChunk = pInput + finalChunkOffset;
-            for (int i = 0; i < 8; i++) pCur[i] = key[i];
-
-            int numBlocks = Math.Max(1, (finalChunkLen + 63) / 64);
-            for (int b = 0; b < numBlocks; b++)
-            {
-                int blockOffset = b * 64;
-                int blockLen = Math.Min(64, finalChunkLen - blockOffset);
-                uint bFlags = flags;
-                if (b == 0) bFlags |= (uint)Blake3Flags.ChunkStart;
-                if (b == numBlocks - 1) bFlags |= (uint)Blake3Flags.ChunkEnd;
-
-                byte* blockPtr = blockLen == 64 ? finalChunk + blockOffset : pBuf;
-                if (blockLen < 64)
-                {
-                    blockBuf.Clear();
-                    Buffer.MemoryCopy(finalChunk + blockOffset, pBuf, 64, blockLen);
-                }
-                Blake3KernelScalar.CompressBlock(pCur, blockPtr, (ulong)finalChunkIdx, (uint)blockLen, bFlags, pCur);
-            }
-
-            for (int i = stackDepth - 1; i >= 0; i--)
-            {
-                bool isRoot = (i == 0);
-                uint pFlags = flags | (uint)Blake3Flags.Parent | (isRoot ? (uint)Blake3Flags.Root : 0);
-                Buffer.MemoryCopy(pStack + (i * 8), pParent, 32, 32);
-                Buffer.MemoryCopy(pCur, pParent + 32, 32, 32);
-
-                if (isRoot)
-                {
-                    EmitRootOutput(key, pParent, 0, 64, pFlags, seekOffset, destination);
-                    return;
-                }
-                Blake3KernelScalar.CompressBlock(key, pParent, 0, 64, pFlags, pCur);
-            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(cvStack));
+            CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(currentCv));
+            CryptographicOperations.ZeroMemory(parentBlock);
+            CryptographicOperations.ZeroMemory(blockBuf);
         }
     }
 
@@ -521,24 +633,25 @@ public sealed unsafe class Blake3Hasher : IKeyedHasher
 
     public void Dispose()
     {
-        if (_disposed) return;
-        fixed (uint* k = _key.Data)
-        fixed (uint* cv = _chunkCv.Data)
-        fixed (byte* buf = _blockBuffer.Data)
-        fixed (uint* stack = _cvStack.Data)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            CryptographicOperations.ZeroMemory(new Span<byte>(k, 32));
-            CryptographicOperations.ZeroMemory(new Span<byte>(cv, 32));
-            CryptographicOperations.ZeroMemory(new Span<byte>(buf, 64));
-            CryptographicOperations.ZeroMemory(new Span<byte>(stack, Blake3Constants.MaxTreeDepth * 8 * 4));
+            fixed (uint* k = _key.Data)
+            fixed (uint* cv = _chunkCv.Data)
+            fixed (byte* buf = _blockBuffer.Data)
+            fixed (uint* stack = _cvStack.Data)
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>(k, 32));
+                CryptographicOperations.ZeroMemory(new Span<byte>(cv, 32));
+                CryptographicOperations.ZeroMemory(new Span<byte>(buf, 64));
+                CryptographicOperations.ZeroMemory(new Span<byte>(stack, Blake3Constants.MaxTreeDepth * 8 * 4));
+            }
+            GC.SuppressFinalize(this);
         }
-        _disposed = true;
-        GC.SuppressFinalize(this);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, typeof(Blake3Hasher));
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, typeof(Blake3Hasher));
     }
 }

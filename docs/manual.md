@@ -1,6 +1,6 @@
 # Glacier.Codec User Manual
 
-This manual documents every public API in `Glacier.Codec` and `Glacier.Codec.Gpu` as implemented in `src/`.
+This manual documents the public APIs in `Glacier.Codec` and `Glacier.Codec.Gpu` as implemented in `src/`.
 
 ## 1. Hardware Capability Probing & Dispatch
 
@@ -9,31 +9,31 @@ Query host SIMD and crypto extensions via `Glacier.Codec.Hardware.CpuCapabilitie
 ```csharp
 using Glacier.Codec.Hardware;
 
-HardwareTier tier = CpuCapabilities.DetectedTier;
+HardwareTier tier = CpuCapabilities.DetectedTier; // Tier0_UltrawideVector, Tier1_MainstreamVector, Tier2_ScalarFallback
 bool hasAvx512 = CpuCapabilities.HasAvx512F;
 bool hasVaes = CpuCapabilities.HasVectorAes;
 bool hasShaNi = CpuCapabilities.HasShaNi;
 bool hasArmAes = CpuCapabilities.HasArm64Aes;
 ```
 
-`HardwareArbiter` routes workloads between `ExecutionTarget.CpuScalar`, `ExecutionTarget.CpuVectorized`, and `ExecutionTarget.GpuAccelerated`:
+`HardwareArbiter` routes workloads between `ExecutionTarget.CpuVector`, `ExecutionTarget.CpuParallelPool`, and `ExecutionTarget.GpuCompute`:
 
 ```csharp
 ExecutionTarget target = HardwareArbiter.RouteWorkload(payloadBytes: 4 * 1024 * 1024, batchCount: 1, gpuAvailable: true);
 ```
 
-Default thresholds (`HardwareArbiterOptions`) vectorize CPU payloads at `1 MB` and recommend GPU offload starting at `4 MB` or batches of `16` items.
+Default thresholds (`HardwareArbiterOptions`) keep small streams (`< 1 MB` and `batchCount < 16`) on single-threaded CPU vector registers (`ExecutionTarget.CpuVector`), route intermediate sizes (`1 MB` to `< 4 MB`) to `ExecutionTarget.CpuParallelPool`, and recommend `ExecutionTarget.GpuCompute` starting at `4 MB` or batches of `16` items.
 
 ---
 
 ## 2. Authenticated Encryption (AEAD)
 
-All AEAD ciphers implement `IAeadCipher` (`IDisposable`) on stateful cipher objects and expose static one-shot helpers. Decryption verifies authentication tags in constant time and zeroes or avoids exposing unauthenticated plaintext on mismatch.
+All AEAD ciphers implement `IAeadCipher` (`IDisposable`) on stateful cipher objects and expose static one-shot helpers. Decryption verifies authentication tags in constant time and zeroes or avoids exposing unauthenticated plaintext on mismatch. Callers must ensure input spans passed to `Decrypt` are not concurrently mutated and do not partially overlap output buffers.
 
 ### 2.1 AES-256-GCM (`Aes256Gcm` & `Aes256GcmCipher`)
 
 - **Key:** 32 bytes | **Nonce:** 12 bytes | **Tag:** 16 bytes
-- Stateful `Aes256GcmCipher` pre-expands round keys and precomputes $H^1 \dots H^8$ GHASH powers into `SecureMemory` for repeated encrypt/decrypt calls, automatically dispatching payloads `>= 256 KB` across `AesGcmParallelEngine` on multi-core x86-64 hosts with `PCLMULQDQ`.
+- Stateful `Aes256GcmCipher` pre-expands round keys and precomputes $H^1 \dots H^8$ GHASH powers into `SecureMemory` for repeated encrypt/decrypt calls, executing stitched 8-way AES-NI + `VPCLMULQDQ` on `>= 128 B` payloads and dispatching across `AesGcmParallelEngine` at `>= 8 MB` on multi-core x86-64 hosts with `PCLMULQDQ`.
 
 ```csharp
 using Glacier.Codec.Cryptography.AesGcm;
@@ -73,12 +73,11 @@ bool ok = XChaCha20Poly1305.Decrypt(key32, nonce24, ciphertext, tag16, decrypted
 
 ### 2.4 Key-Committing AEAD (`CommittingAead` & `CommittingAeadCipher`)
 
-CMT-4 key-committing wrapper producing a 48-byte tag (`commitment[32] || innerTag[16]`) keyed through BLAKE3 so ciphertext cannot validate under two distinct keys or nonces. Supported inner algorithms (`CommittingAeadAlgorithm`):
+CMT-1 key-and-nonce committing wrapper producing a 48-byte tag (`commitment[32] || innerTag[16]`) keyed through BLAKE3 so ciphertext cannot validate under two distinct keys or nonces. Supported inner algorithms (`CommittingAeadAlgorithm`):
 
 - `CommittingAeadAlgorithm.Aes256Gcm` (12-byte nonce)
-- `CommittingAeadAlgorithm.Aes256GcmSiv` (12-byte nonce)
-- `CommittingAeadAlgorithm.ChaCha20Poly1305` (12-byte nonce)
 - `CommittingAeadAlgorithm.XChaCha20Poly1305` (24-byte nonce)
+- `CommittingAeadAlgorithm.Aes256GcmSiv` (12-byte nonce)
 
 ```csharp
 using Glacier.Codec.Cryptography.CommittingAead;
@@ -139,24 +138,26 @@ uint h32 = XxHash32.Hash(data, seed: 0);
 ulong h32_64 = XxHash32.Hash64(data, seed: 0);
 ```
 
-Streaming `XxHash3Hasher` is available when hashing chunked buffers incrementally.
+Streaming `XxHash3Hasher` / `XxHash3Stream` is available when hashing chunked buffers incrementally.
 
 ---
 
-## 4. Key Derivation & Post-Quantum Key Exchange
+## 4. Key Derivation & Post-Quantum Cryptography
 
 ### 4.1 Argon2id (`Glacier.Codec.Cryptography.Kdf.Argon2id`)
 
-Implements RFC 9106 memory-hard KDF (`DefaultIterations = 3`, `DefaultMemoryKb = 65536`, `DefaultParallelism = 4`):
+Implements RFC 9106 memory-hard KDF (`DefaultIterations = 3`, `DefaultMemoryKb = 65536`, `DefaultParallelism = 4`). Each call rents a 64-byte aligned matrix slab from `UnmanagedSlabPool.Shared` (or aligned native memory when `> 2 GiB - 1`), zero-wiping and returning it on completion:
 
 ```csharp
 using Glacier.Codec.Cryptography.Kdf;
 
 Span<byte> derivedKey = stackalloc byte[32];
 Argon2id.DeriveKey(password, salt, derivedKey, iterations: 3, memoryKb: 65536, parallelism: 4);
-```
 
-Reuse a stateful `new Argon2id(iterations, memoryKb, parallelism)` instance across repeated derivations so matrix memory stays pooled and zero-wiped on disposal.
+// Optional stateful wrapper implementing IKeyDerivationFunction:
+using var kdf = new Argon2id(iterations: 3, memoryKb: 65536, parallelism: 4);
+kdf.DeriveKey(password, salt, derivedKey);
+```
 
 ### 4.2 ML-KEM-768 & ML-KEM-1024 (`MlKemEngine`)
 
@@ -255,7 +256,7 @@ frodo.Encapsulate(kp.PublicKey, ct, ss);
 
 ### 4.7 Code-Based KEM (`HqcEngine`)
 
-`Hqc128` (Level 1), `Hqc192` (Level 3), and `Hqc256` (Level 5) implement NIST-selected Hamming Quasi-Cyclic (HQC) over $\mathbb{F}_2[X]/(X^n - 1)$ with `PCLMULQDQ` Karatsuba multiplication, constant-time Reed-Muller / Reed-Solomon decoding, and Fujisaki-Okamoto implicit rejection:
+`Hqc128` (Level 1), `Hqc192` (Level 3), and `Hqc256` (Level 5) implement Round-4 Hamming Quasi-Cyclic (HQC) over $\mathbb{F}_2[X]/(X^n - 1)$ with `PCLMULQDQ` Karatsuba multiplication, constant-time Reed-Muller / Reed-Solomon decoding, and Fujisaki-Okamoto implicit rejection:
 
 ```csharp
 Hqc256 hqc = HqcEngine.Hqc256;
@@ -279,44 +280,147 @@ hqc.Encapsulate(kp.PublicKey, ct, ss);
 | `MlKem1024FrodoKem1344` | Module-LWE + Unstructured LWE | 5 + 5 | 23,088 B | 46,288 B | 23,264 B | 32 B | Dual-lattice long-term storage |
 | `MlKem1024Hqc256` | Module-LWE + QCSD | 5 + 5 | 8,813 B | 10,517 B | 15,989 B | 32 B | Zero shared assumption dual-PQC |
 
-See [examples/Glacier.Codec.PqcExamples/Program.cs](../examples/Glacier.Codec.PqcExamples/Program.cs) for a runnable end-to-end sample.
+### 4.9 Post-Quantum Digital Signatures (`ML-DSA`, `SLH-DSA`, `HybridSignature`, `SignatureFactory`)
+
+All signature engines implement `ISignatureAlgorithm` with `SignatureAlgorithm` wire IDs, zero-reflection `SignatureFactory` lookup, `SignatureKeyPair` (`SecureMemory` secret keys), hedged `Sign` by default, deterministic `SignDeterministic`, and optional pure `context` (`<= 255` bytes):
+
+```csharp
+using Glacier.Codec.Cryptography.PostQuantum;
+
+// Static helpers or crypto-agile factory:
+using SignatureKeyPair kp = SignatureFactory.CreateKeyPair(SignatureAlgorithm.MlDsa87SlhDsaShake256s);
+byte[] sig = kp.Sign("signed payload"u8, context: "MyApp.v1"u8);
+bool valid = kp.Verify("signed payload"u8, sig, context: "MyApp.v1"u8);
+
+// Direct span APIs (zero heap allocation):
+ISignatureAlgorithm mldsa = MlDsaEngine.MlDsa65; // or MlDsa65 / MlDsa87 static helpers
+Span<byte> pk = stackalloc byte[MlDsa65.PublicKeyBytes];   // 1,952 B
+Span<byte> sk = stackalloc byte[MlDsa65.SecretKeyBytes];   // 4,032 B
+Span<byte> sigSpan = stackalloc byte[MlDsa65.SignatureBytes]; // 3,309 B
+MlDsa65.GenerateKeyPair(pk, sk);
+MlDsa65.Sign(sk, "msg"u8, sigSpan, "ctx"u8);
+bool ok = MlDsa65.Verify(pk, "msg"u8, sigSpan, "ctx"u8);
+
+// Stateless hash-based SLH-DSA (FIPS 205) & custom hybrids:
+ISignatureAlgorithm slh = SlhDsaShakeEngine.SlhDsaShake256s;
+var customSig = SignatureFactory.Combine(MlDsaEngine.MlDsa65, SlhDsaShakeEngine.SlhDsaShake128f, "Custom.v1"u8);
+```
+
+| Algorithm (`SignatureAlgorithm`) | Standard / Hardness | NIST Level | Public Key | Secret Key | Signature |
+| :--- | :--- | :---: | ---: | ---: | ---: |
+| `MlDsa65` | FIPS 204 Module-LWE | 3 | 1,952 B | 4,032 B | 3,309 B |
+| `MlDsa87` | FIPS 204 Module-LWE (CNSA 2.0) | 5 | 2,592 B | 4,896 B | 4,627 B |
+| `SlhDsaShake128f` | FIPS 205 SHAKE256 Hash-Based (fast) | 1 | 32 B | 64 B | 17,088 B |
+| `SlhDsaShake256f` | FIPS 205 SHAKE256 Hash-Based (fast) | 5 | 64 B | 128 B | 49,856 B |
+| `SlhDsaShake256s` | FIPS 205 SHAKE256 Hash-Based (compact) | 5 | 64 B | 128 B | 29,792 B |
+| `MlDsa87SlhDsaShake256s` | Dual-Assumption Hybrid (Default) | 5 | 2,656 B | 5,024 B | 34,419 B |
+
+See [examples/Glacier.Codec.PqcExamples/Program.cs](../examples/Glacier.Codec.PqcExamples/Program.cs) for runnable samples.
 
 ---
 
-## 5. Compression Codecs
+## 5. Multi-Recipient PQC Envelope (`GlacierEnvelope`)
 
-### 5.1 LZ4 (`Lz4Codec` & `Lz4FrameCodec`)
+`GlacierEnvelope` (`Glacier.Codec.Cryptography.Envelope`) seals and streams `.gpqc` v1 envelopes with dual-PQC KEMs (`MlKem1024Hqc256` default), RFC 9106 `Argon2id` passphrase slots (`>= 64 MiB`, `>= 3` passes in production), BLAKE3 CMT-1 `CommittingAeadCipher`, `HeaderMac` binding, optional `"GSIG"` signature trailers (`SignatureCoversHeader`), and bounded-memory streaming.
 
-- `Lz4Codec.Compress` / `Lz4Codec.Decompress`: Raw block codec (`ICompressionCodec`).
-- `Lz4FrameCodec.EncodeFrame` / `Lz4FrameCodec.DecodeFrame`: Standard LZ4 frame format with block/content xxHash32 checksums.
-- `Lz4StreamCompressor` / `Lz4StreamDecompressor`: Chunked streaming wrappers (`IStreamingCompressor`, `IStreamingDecompressor`).
+```csharp
+using Glacier.Codec.Cryptography.Envelope;
+using Glacier.Codec.Cryptography.PostQuantum;
+
+using KemKeyPair recipientKp = GlacierEnvelope.CreateKeyPair(); // MlKem1024Hqc256
+using SignatureKeyPair signerKp = GlacierEnvelope.CreateSigningKeyPair(); // MlDsa87SlhDsaShake256s
+using var signingCreds = new EnvelopeSigningCredentials(in signerKp);
+using var trustedSigners = new EnvelopeVerifierSet().AddSigner(in signerKp);
+
+using var recipients = new EnvelopeRecipientSet()
+    .AddKem(in recipientKp)
+    .AddPassphrase("correct horse battery staple".AsSpan());
+
+// 1. Span or Stream encryption (sync & async):
+byte[] sealedEnvelope = GlacierEnvelope.Encrypt(
+    "classified payload"u8,
+    recipients,
+    associatedData: "doc-v1"u8,
+    new EnvelopeEncryptionOptions { SigningCredentials = signingCreds });
+
+// 2. DEK-less signature verification & unauthenticated header inspection:
+EnvelopeHeaderInfo info = GlacierEnvelope.InspectHeader(sealedEnvelope);
+bool sigOk = GlacierEnvelope.VerifySignature(sealedEnvelope, trustedSigners);
+
+// 3. Strict signed decryption (buffers via VerifiedPlaintextSpool until GSIG verifies):
+using var creds = new EnvelopeCredentialSet().AddKem(in recipientKp);
+EnvelopeDecryptionOptions strictOpts = EnvelopeDecryptionOptions.CreateStrictSigned(trustedSigners);
+byte[] plaintext = GlacierEnvelope.Decrypt(sealedEnvelope, creds, "doc-v1"u8, strictOpts);
+```
+
+Streaming and key-rotation methods:
+- `Encrypt(Stream plaintext, Stream destination, ...)` / `EncryptAsync(...)`
+- `Decrypt(Stream envelope, Stream destination, ...)` / `DecryptAsync(...)` (plus `TryDecrypt` on spans)
+- `VerifySignature(Stream envelope, ...)` / `VerifySignatureAsync(...)`
+- `RewrapRecipients(...)` / `RewrapRecipientsAsync(...)` — updates recipient slots under the existing DEK (unsigned envelopes only; throws `NotSupportedException` if signed)
+- `RotateDataKey(...)` / `RotateDataKeyAsync(...)` (aliases `RekeyStream` / `RekeyStreamAsync`) — re-encrypts under a fresh CSPRNG `DEK` and `EnvelopeId`, supporting optional re-signing (`AllowDropSignatureOnRotate` / `AllowResignUnauthenticatedSource` policy guards).
+
+See [docs/envelope-spec.md](envelope-spec.md) and [docs/pqc-signatures-spec.md](pqc-signatures-spec.md) for the complete specification.
+
+---
+
+## 6. Compression Codecs & Incremental Streams
+
+### 6.1 LZ4 (`Lz4Codec`, `Lz4FrameCodec`, `Lz4FrameEncoderStream`, `Lz4FrameDecoderStream`)
+
+- `Lz4Codec.Compress` / `Lz4Codec.Decompress`: Raw block codec (`ICompressionCodec`) with `Lz4CompressionLevel` (`Fast`, `Default`, `High`).
+- `Lz4FrameCodec.EncodeFrame` / `Lz4FrameCodec.DecodeFrame` / `MaximumCompressedFrameSize`: Standard LZ4 Frame v1.6.2 format supporting concatenated/skippable frames and block/content xxHash32 checksums.
+- `Lz4FrameEncoderStream` / `Lz4FrameDecoderStream`: True stateful incremental `Stream` codecs supporting arbitrary chunk sizes (1 B to multi-MB), cross-block history, and `maxDecompressedBytes` limits.
+- `Lz4StreamCompressor` / `Lz4StreamDecompressor`: Stateless chunked `IStreamingCompressor` / `IStreamingDecompressor` adapters.
 
 ```csharp
 using Glacier.Codec.Compression.Lz4;
 
 Span<byte> dst = new byte[Lz4Codec.MaximumCompressedSize(src.Length)];
-int compressedLen = Lz4Codec.Compress(src, dst);
+int compressedLen = Lz4Codec.Compress(src, dst, Lz4CompressionLevel.Default);
 int restoredLen = Lz4Codec.Decompress(dst[..compressedLen], restored);
+
+// True incremental LZ4 frame streaming:
+using var ms = new MemoryStream();
+using (var enc = new Lz4FrameEncoderStream(ms, contentChecksum: true, level: Lz4CompressionLevel.Default, leaveOpen: true))
+{
+    enc.Write(src);
+    enc.Finish();
+}
+ms.Position = 0;
+using var dec = new Lz4FrameDecoderStream(ms, maxDecompressedBytes: 64 * 1024 * 1024);
 ```
 
-### 5.2 Zstandard (`ZstdCodec`, `ZstdStreamCompressor`, `ZstdStreamDecompressor`)
+### 6.2 Zstandard (`ZstdCodec`, `ZstdEncoderStream`, `ZstdDecoderStream`)
 
-RFC 8878 multi-block encoder/decoder supporting `Compressed_Block`, `RLE_Block`, and `Raw_Block`, 1-stream and 4-stream Huffman literals, predefined FSE sequences, 3-entry repeat offsets, skippable frames, and xxHash64 content checksums:
+RFC 8878 block/frame encoder and decoder (`ZstdCompressionLevel`: `Fast`, `Default`, `High`) supporting `Compressed_Block`, `RLE_Block`, and `Raw_Block`, RLE/1-stream/4-stream backward Huffman literals, predefined FSE sequences, 3-entry repeat offsets, concatenated/skippable frames, and xxHash64 content checksums:
 
 ```csharp
 using Glacier.Codec.Compression.Zstd;
 
 Span<byte> dst = new byte[ZstdCodec.MaximumCompressedSize(src.Length)];
-int written = ZstdCodec.Compress(src, dst);
+int written = ZstdCodec.Compress(src, dst, ZstdCompressionLevel.Default);
 int restoredBytes = ZstdCodec.Decompress(dst[..written], restored);
+
+// True incremental Zstd streaming (256 KB sliding window, ArrayPool<T> buffer reuse):
+using var outMs = new MemoryStream();
+using (var zEnc = new ZstdEncoderStream(outMs, ZstdCompressionLevel.Default, contentChecksum: true, leaveOpen: true))
+{
+    zEnc.Write(src);
+    zEnc.Finish();
+}
+outMs.Position = 0;
+using var zDec = new ZstdDecoderStream(outMs, maxDecompressedBytes: 64 * 1024 * 1024);
 ```
+
+`ZstdStreamCompressor` / `ZstdStreamDecompressor` remain available for stateless frame-per-chunk `IStreamingCompressor` / `IStreamingDecompressor` usage.
 
 ---
 
-## 6. Memory Pools & Secret Handling
+## 7. Memory Pools & Secret Handling
 
-- **`UnmanagedSlabPool`:** Leases 64-byte cacheline-aligned unmanaged slabs across `64 KB`, `1 MB`, and `4 MB` tiers (`SlabLease` ref struct). Always dispose via `using` so `CryptographicOperations.ZeroMemory` scrubs the slab on return.
-- **`SecureMemory`:** Wraps pinned unmanaged secret buffers with `CreateAndWipeSource(Span<byte>)`, `ConstantTimeEquals(ReadOnlySpan<byte>)`, and guaranteed zero-wipe on `Dispose()`.
+- **`UnmanagedSlabPool`:** Leases 64-byte cacheline-aligned unmanaged slabs across `64 KB`, `1 MB`, and `4 MB` tiers (`SlabLease` ref struct with pool-side lease token validation). Always dispose via `using` so `CryptographicOperations.ZeroMemory` scrubs the slab on return.
+- **`SecureMemory`:** Wraps 64-byte aligned unmanaged secret buffers with `CreateAndWipeSource(Span<byte>)`, `ConstantTimeEquals(ReadOnlySpan<byte>)`, lock-free reference-counted leases, and guaranteed zero-wipe on `Dispose()`.
 
 ```csharp
 using Glacier.Codec.Memory;
@@ -329,17 +433,26 @@ using SecureMemory secret = SecureMemory.CreateAndWipeSource(rawKeyBytes);
 
 ---
 
-## 7. GPU Acceleration (`Glacier.Codec.Gpu` & CLI)
+## 8. GPU Acceleration (`Glacier.Codec.Gpu` & CLI)
 
-`Glacier.Codec.Gpu` accelerates fixed **64-byte single-block** batch hashing (CUDA) and **60-byte header + 4-byte nonce** proof-of-work prefix search for BLAKE3 and SHA-256 across NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`, `.ptx` PTX ISA 9.3, `sm_75+`) and Windows Direct3D 12 DirectCompute (`cs_5_0` HLSL). Multi-block arbitrary-length GPU streaming is intentionally omitted; use `Glacier.Codec` CPU SIMD paths for large buffers.
+`Glacier.Codec.Gpu` accelerates fixed **64-byte single-block** batch hashing (CUDA) and **60-byte header + 4-byte nonce** proof-of-work prefix search for BLAKE3 and SHA-256 across NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`, `.ptx` PTX ISA 8.4, `sm_75+`) and Windows Direct3D 12 DirectCompute (`cs_5_0` HLSL via direct COM vtable bindings `D3D12Native`, zero external trim dependencies). Multi-block arbitrary-length GPU streaming is intentionally omitted; use `Glacier.Codec` CPU SIMD paths for large buffers.
 
 ```csharp
 using Glacier.Codec.Gpu;
+using Glacier.Codec.Gpu.Engines;
 
-if (GpuCryptographer.IsHardwareAccelerated)
+if (GpuCryptographer.IsHardwareAccelerated) // IsCudaAvailable || IsD3D12Available
 {
-    uint[] matches = GpuCryptographer.SearchBlake3Nonce(header60Bytes, startNonce: 0, difficultyMask: 0x0000FFFF, nonceCount: 10_000_000);
+    uint[] matches = GpuCryptographer.SearchBlake3Nonce(
+        header60Bytes,
+        baseNonce: 0,
+        targetZerosMask: 0x0000FFFF,
+        searchCount: 10_000_000);
 }
+
+// Low-level backend control:
+// - CUDA: GpuDevice, GpuBlake3Engine (HashBatch / SearchNonce), GpuSha256Engine (HashBatch / SearchNonce)
+// - D3D12: GpuD3D12Engine (EnumerateAdapters / SearchNonceBlake3 / SearchNonceSha256)
 ```
 
 ### CLI Commands (`Glacier.Codec.Gpu.Cli`)

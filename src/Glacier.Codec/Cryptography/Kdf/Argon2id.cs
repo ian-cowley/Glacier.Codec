@@ -3,6 +3,7 @@ namespace Glacier.Codec.Cryptography.Kdf;
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
@@ -23,7 +24,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
     public const int BlockSize = 1024;       // 1024 bytes per block (128 ulongs)
     public const int WordsPerBlock = 128;
 
-    private const long ParallelSliceThreshold = 64;
+    private const long ParallelSliceThreshold = 512;
 
     private static readonly int s_workerCount = Math.Max(1, Environment.ProcessorCount);
     private static readonly Thread[] s_threads = new Thread[s_workerCount - 1];
@@ -36,6 +37,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         public int Claimed;
         public int Completed = 1;
         public int* RemainingPtr;
+        public Exception? Error;
         public int StartLane;
         public int LaneStride;
         public int TotalLanes;
@@ -109,6 +111,10 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                     ExecuteSliceOnLane(lane, pass, slice, p, t, mPrime, q, s, matrixWords);
                 }
             }
+            catch (Exception ex)
+            {
+                slot.Error = ex;
+            }
             finally
             {
                 if (remPtr != null)
@@ -120,7 +126,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         }
     }
 
-    private bool _disposed;
+    private int _disposed;
 
     public int Iterations { get; }
     public int MemoryKb { get; }
@@ -136,8 +142,8 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
     {
         if (iterations < 1)
             throw new ArgumentOutOfRangeException(nameof(iterations), "Iterations must be at least 1.");
-        if (parallelism < 1)
-            throw new ArgumentOutOfRangeException(nameof(parallelism), "Parallelism must be at least 1.");
+        if (parallelism < 1 || parallelism > 0x00FF_FFFF)
+            throw new ArgumentOutOfRangeException(nameof(parallelism), "Parallelism must be between 1 and 2^24 - 1 (RFC 9106).");
         if ((long)memoryKb < 8L * parallelism)
             throw new ArgumentOutOfRangeException(nameof(memoryKb), $"Memory must be at least 8 * parallelism KiB ({8L * parallelism} KiB).");
 
@@ -164,7 +170,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         ReadOnlySpan<byte> associatedData,
         Span<byte> derivedKey)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         DeriveKeyCore(password, salt, secret, associatedData, derivedKey, Iterations, MemoryKb, Parallelism);
     }
 
@@ -180,10 +186,12 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
     {
         if (iterations < 1)
             throw new ArgumentOutOfRangeException(nameof(iterations), "Iterations must be at least 1.");
-        if (parallelism < 1)
-            throw new ArgumentOutOfRangeException(nameof(parallelism), "Parallelism must be at least 1.");
+        if (parallelism < 1 || parallelism > 0x00FF_FFFF)
+            throw new ArgumentOutOfRangeException(nameof(parallelism), "Parallelism must be between 1 and 2^24 - 1 (RFC 9106).");
         if ((long)memoryKb < 8L * parallelism)
             throw new ArgumentOutOfRangeException(nameof(memoryKb), $"Memory must be at least 8 * parallelism KiB ({8L * parallelism} KiB).");
+        if (salt.Length < 8)
+            throw new ArgumentException("Argon2id salt must be at least 8 bytes (RFC 9106 Section 3.1).", nameof(salt));
         if (derivedKey.Length < 4)
             throw new ArgumentException("Derived key length must be at least 4 bytes.", nameof(derivedKey));
 
@@ -201,7 +209,9 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
 
         // 1. Compute H0 initial digest (64 bytes)
         Span<byte> h0 = stackalloc byte[64];
-        ComputeH0(p, tagLen, m, t, Version, Type, password, salt, secret, associatedData, h0);
+        Span<byte> seedBuf = stackalloc byte[72];
+        ulong* cBlock = stackalloc ulong[WordsPerBlock];
+        CryptographicOperations.ZeroMemory(new Span<byte>(cBlock, BlockSize));
 
         // 2. Rent 64-byte aligned unmanaged slab (<= 2 GB-1) or allocate large aligned native matrix (>= 2 GB)
         SlabLease lease = default;
@@ -210,7 +220,9 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
 
         try
         {
-            if (totalBytes <= int.MaxValue)
+            ComputeH0(p, tagLen, m, t, Version, Type, password, salt, secret, associatedData, h0);
+
+            if (totalBytes <= UnmanagedSlabPool.HugeSlabSize)
             {
                 lease = UnmanagedSlabPool.Shared.Rent((int)totalBytes);
                 matrixPtr = (byte*)lease.Pointer;
@@ -225,7 +237,6 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
             ulong* matrixWords = (ulong*)matrixPtr;
 
             // 3. Initialize first two blocks per lane (B[i, 0] and B[i, 1])
-            Span<byte> seedBuf = stackalloc byte[72];
             h0.CopyTo(seedBuf.Slice(0, 64));
 
             for (int lane = 0; lane < p; lane++)
@@ -238,6 +249,17 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                 BinaryPrimitives.WriteInt32LittleEndian(seedBuf.Slice(64, 4), 1);
                 Span<byte> b1 = new(matrixPtr + ((nuint)lane * (nuint)q + 1) * (nuint)BlockSize, BlockSize);
                 ComputeHPrime(seedBuf, b1);
+
+                if (!BitConverter.IsLittleEndian)
+                {
+                    ulong* b0Words = matrixWords + ((nuint)lane * (nuint)q) * (nuint)WordsPerBlock;
+                    ulong* b1Words = b0Words + WordsPerBlock;
+                    for (int k = 0; k < WordsPerBlock; k++)
+                    {
+                        b0Words[k] = BinaryPrimitives.ReverseEndianness(b0Words[k]);
+                        b1Words[k] = BinaryPrimitives.ReverseEndianness(b1Words[k]);
+                    }
+                }
             }
 
             // 4. Multi-pass block iteration
@@ -251,7 +273,6 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
             }
 
             // 5. Finalization: XOR last column of all lanes
-            ulong* cBlock = stackalloc ulong[WordsPerBlock];
             ulong* firstLaneLastCol = matrixWords + ((nuint)(q - 1) * (nuint)WordsPerBlock);
             for (int k = 0; k < WordsPerBlock; k++)
             {
@@ -267,15 +288,23 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                 }
             }
 
+            if (!BitConverter.IsLittleEndian)
+            {
+                for (int k = 0; k < WordsPerBlock; k++)
+                {
+                    cBlock[k] = BinaryPrimitives.ReverseEndianness(cBlock[k]);
+                }
+            }
+
             // 6. Compute Tag = H'(C, tagLen)
             ReadOnlySpan<byte> cSpan = new(cBlock, BlockSize);
             ComputeHPrime(cSpan, derivedKey);
-
-            // Zeroize intermediate cBlock
-            CryptographicOperations.ZeroMemory(new Span<byte>(cBlock, BlockSize));
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(new Span<byte>(cBlock, BlockSize));
+            CryptographicOperations.ZeroMemory(seedBuf);
+            CryptographicOperations.ZeroMemory(h0);
             if (matrixPtr != null)
             {
                 if (ownsRawNative)
@@ -285,11 +314,10 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                 }
                 else
                 {
-                    CryptographicOperations.ZeroMemory(new Span<byte>(matrixPtr, (int)totalBytes));
+                    // UnmanagedSlabPool.Return performs the single zero-wipe for pooled slabs.
                     lease.Dispose();
                 }
             }
-            CryptographicOperations.ZeroMemory(h0);
         }
     }
 
@@ -343,6 +371,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         int claimedCount = 0;
         for (int i = 0; i < s_workers.Length && claimedCount < maxClaims; i++)
         {
+            if (s_shutdown) break;
             if (Volatile.Read(ref s_workers[i].Claimed) == 0 &&
                 Interlocked.CompareExchange(ref s_workers[i].Claimed, 1, 0) == 0)
             {
@@ -353,27 +382,45 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void WaitForSliceWorkers(ref int remaining, ReadOnlySpan<int> claimedSlots)
+    private static void WaitForSliceWorkers(ref int remaining, ReadOnlySpan<int> claimedSlots, bool throwOnErrorOrShutdown = true)
     {
         if (Volatile.Read(ref remaining) != 0)
         {
             var sw = new SpinWait();
-            while (Volatile.Read(ref remaining) != 0)
+            while (Volatile.Read(ref remaining) != 0 && !s_shutdown)
             {
                 sw.SpinOnce();
             }
         }
 
+        Exception? firstError = null;
         for (int i = 0; i < claimedSlots.Length; i++)
         {
             WorkerSlot slot = s_workers[claimedSlots[i]];
             if (Volatile.Read(ref slot.Completed) == 0)
             {
                 var sw = new SpinWait();
-                while (Volatile.Read(ref slot.Completed) == 0)
+                while (Volatile.Read(ref slot.Completed) == 0 && !s_shutdown)
                 {
                     sw.SpinOnce();
                 }
+            }
+
+            if (firstError is null && slot.Error is not null)
+            {
+                firstError = slot.Error;
+            }
+        }
+
+        if (throwOnErrorOrShutdown)
+        {
+            if (firstError is not null)
+            {
+                ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+            if (s_shutdown)
+            {
+                throw new OperationCanceledException("Argon2id worker pool is shutting down.");
             }
         }
     }
@@ -384,6 +431,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         for (int i = 0; i < claimedSlots.Length; i++)
         {
             WorkerSlot slot = s_workers[claimedSlots[i]];
+            slot.Error = null;
             slot.RemainingPtr = null;
             slot.MatrixWords = null;
             Volatile.Write(ref slot.Claimed, 0);
@@ -443,6 +491,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                         slot.LaneLength = q;
                         slot.SliceLength = s;
                         slot.MatrixWords = matrixWords;
+                        slot.Error = null;
                         slot.RemainingPtr = &remaining;
                         Volatile.Write(ref slot.Completed, 0);
                         slot.StartEvent.Set();
@@ -468,7 +517,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
                 {
                     Interlocked.Add(ref remaining, -(claimedCount - dispatchedCount));
                 }
-                WaitForSliceWorkers(ref remaining, activeSlots.Slice(0, dispatchedCount));
+                WaitForSliceWorkers(ref remaining, activeSlots.Slice(0, dispatchedCount), throwOnErrorOrShutdown: false);
             }
 
             ReleaseWorkerSlots(activeSlots);
@@ -558,35 +607,41 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         Span<byte> destination)
     {
         var blake = new Blake2bCore(64);
+        try
+        {
+            Span<byte> header = stackalloc byte[24];
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(0, 4), p);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(4, 4), tagLen);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), m);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(12, 4), t);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(16, 4), v);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(20, 4), y);
+            blake.Update(header);
 
-        Span<byte> header = stackalloc byte[24];
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(0, 4), p);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(4, 4), tagLen);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), m);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(12, 4), t);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(16, 4), v);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(20, 4), y);
-        blake.Update(header);
+            Span<byte> lenBuf = stackalloc byte[4];
 
-        Span<byte> lenBuf = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, password.Length);
+            blake.Update(lenBuf);
+            if (!password.IsEmpty) blake.Update(password);
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, password.Length);
-        blake.Update(lenBuf);
-        if (!password.IsEmpty) blake.Update(password);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, salt.Length);
+            blake.Update(lenBuf);
+            if (!salt.IsEmpty) blake.Update(salt);
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, salt.Length);
-        blake.Update(lenBuf);
-        if (!salt.IsEmpty) blake.Update(salt);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, secret.Length);
+            blake.Update(lenBuf);
+            if (!secret.IsEmpty) blake.Update(secret);
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, secret.Length);
-        blake.Update(lenBuf);
-        if (!secret.IsEmpty) blake.Update(secret);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, associatedData.Length);
+            blake.Update(lenBuf);
+            if (!associatedData.IsEmpty) blake.Update(associatedData);
 
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, associatedData.Length);
-        blake.Update(lenBuf);
-        if (!associatedData.IsEmpty) blake.Update(associatedData);
-
-        blake.Finalize(destination);
+            blake.Finalize(destination);
+        }
+        finally
+        {
+            blake.Clear();
+        }
     }
 
     /// <summary>
@@ -601,9 +656,16 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         if (length <= 64)
         {
             var blake = new Blake2bCore(length);
-            blake.Update(lenPrefix);
-            blake.Update(input);
-            blake.Finalize(destination);
+            try
+            {
+                blake.Update(lenPrefix);
+                blake.Update(input);
+                blake.Finalize(destination);
+            }
+            finally
+            {
+                blake.Clear();
+            }
             return;
         }
 
@@ -614,23 +676,29 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
 
         // V_1 = Blake2b_64(LE32(length) || input)
         var blake1 = new Blake2bCore(64);
-        blake1.Update(lenPrefix);
-        blake1.Update(input);
-        blake1.Finalize(v);
-
-        v.Slice(0, 32).CopyTo(destination.Slice(0, 32));
-
-        for (int i = 2; i <= r; i++)
+        try
         {
-            Blake2bCore.ComputeHash(v, v, 64);
-            v.Slice(0, 32).CopyTo(destination.Slice((i - 1) * 32, 32));
+            blake1.Update(lenPrefix);
+            blake1.Update(input);
+            blake1.Finalize(v);
+
+            v.Slice(0, 32).CopyTo(destination.Slice(0, 32));
+
+            for (int i = 2; i <= r; i++)
+            {
+                Blake2bCore.ComputeHash(v, v, 64);
+                v.Slice(0, 32).CopyTo(destination.Slice((i - 1) * 32, 32));
+            }
+
+            // Final round V_{r+1} = Blake2b_{length - 32*r}(V_r)
+            int remaining = length - 32 * r;
+            Blake2bCore.ComputeHash(v, destination.Slice(32 * r, remaining), remaining);
         }
-
-        // Final round V_{r+1} = Blake2b_{length - 32*r}(V_r)
-        int remaining = length - 32 * r;
-        Blake2bCore.ComputeHash(v, destination.Slice(32 * r, remaining), remaining);
-
-        CryptographicOperations.ZeroMemory(v);
+        finally
+        {
+            blake1.Clear();
+            CryptographicOperations.ZeroMemory(v);
+        }
     }
 
     /// <summary>
@@ -682,6 +750,6 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
+        Interlocked.Exchange(ref _disposed, 1);
     }
 }

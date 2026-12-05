@@ -25,7 +25,13 @@ public sealed class ConstantTimeTests
         int warmupRounds = 400,
         int pairsPerRun = 1500)
     {
+        var warmupClock = Stopwatch.StartNew();
         for (int i = 0; i < warmupRounds; i++)
+        {
+            class0();
+            class1();
+        }
+        for (int extra = 0; extra < 4096 && warmupClock.ElapsedMilliseconds < 60; extra++)
         {
             class0();
             class1();
@@ -66,15 +72,20 @@ public sealed class ConstantTimeTests
             absDiffs[i] = diff < 0 ? -diff : diff;
         }
 
+        return ComputeTrimmedPairedT(diffs, absDiffs);
+    }
+
+    private static double ComputeTrimmedPairedT(long[] diffs, long[] absDiffs)
+    {
         // Crop upper 5% largest |diff| outliers to filter OS preemption spikes
         Array.Sort(absDiffs);
-        long cutoff = absDiffs[(int)(pairsPerRun * 0.95)];
+        long cutoff = absDiffs[(int)(diffs.Length * 0.95)];
 
         long n = 0;
         double mean = 0;
         double m2 = 0;
 
-        for (int i = 0; i < pairsPerRun; i++)
+        for (int i = 0; i < diffs.Length; i++)
         {
             long d = diffs[i];
             long absD = d < 0 ? -d : d;
@@ -96,12 +107,7 @@ public sealed class ConstantTimeTests
 
         double variance = m2 / (n - 1);
         double se = Math.Sqrt(variance / n);
-        if (se <= 1e-12)
-        {
-            return 0.0;
-        }
-
-        return mean / se;
+        return se <= 1e-12 ? 0.0 : mean / se;
     }
 
     private static void AssertConstantTime(Action class0, Action class1, int pairs = 1500)
@@ -121,6 +127,114 @@ public sealed class ConstantTimeTests
         }
 
         Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} >= {ConstantTimeThreshold:F1} across 3 trials.");
+    }
+
+    private static double MeasurePairedTPrepared(
+        Action prep0,
+        Action prep1,
+        Action target,
+        int warmupRounds = 400,
+        int pairsPerRun = 1200)
+    {
+        var warmupClock = Stopwatch.StartNew();
+        for (int i = 0; i < warmupRounds; i++)
+        {
+            prep0(); target();
+            prep1(); target();
+        }
+        for (int extra = 0; extra < 4096 && warmupClock.ElapsedMilliseconds < 60; extra++)
+        {
+            prep0(); target();
+            prep1(); target();
+        }
+
+        long[] diffs = new long[pairsPerRun];
+        long[] absDiffs = new long[pairsPerRun];
+        var rng = new Random(0x5EED_D0DE);
+
+        for (int i = 0; i < pairsPerRun; i++)
+        {
+            long d0, d1;
+            if ((rng.Next() & 1) == 0)
+            {
+                prep0();
+                long a0 = Stopwatch.GetTimestamp();
+                target();
+                long a1 = Stopwatch.GetTimestamp();
+                prep1();
+                long b0 = Stopwatch.GetTimestamp();
+                target();
+                long b1 = Stopwatch.GetTimestamp();
+                d0 = a1 - a0;
+                d1 = b1 - b0;
+            }
+            else
+            {
+                prep1();
+                long b0 = Stopwatch.GetTimestamp();
+                target();
+                long b1 = Stopwatch.GetTimestamp();
+                prep0();
+                long a0 = Stopwatch.GetTimestamp();
+                target();
+                long a1 = Stopwatch.GetTimestamp();
+                d0 = a1 - a0;
+                d1 = b1 - b0;
+            }
+
+            long diff = d0 - d1;
+            diffs[i] = diff;
+            absDiffs[i] = diff < 0 ? -diff : diff;
+        }
+
+        return ComputeTrimmedPairedT(diffs, absDiffs);
+    }
+
+    private static void AssertConstantTimePrepared(Action prep0, Action prep1, Action target, int pairs = 1200)
+    {
+        double minAbsT = double.MaxValue;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            double t = Math.Abs(MeasurePairedTPrepared(prep0, prep1, target, warmupRounds: 400, pairsPerRun: pairs));
+            if (t < minAbsT)
+            {
+                minAbsT = t;
+            }
+            if (t < ConstantTimeThreshold)
+            {
+                return;
+            }
+        }
+
+        Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} >= {ConstantTimeThreshold:F1} across 3 trials.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunAesGcmDecryptBatch(
+        Aes256GcmCipher cipher,
+        byte[] ct,
+        byte[] nonce,
+        byte[] tag,
+        byte[] outPt)
+    {
+        int ok = 0;
+        for (int r = 0; r < 32; r++)
+        {
+            ok += cipher.Decrypt(ct, default, nonce, tag, outPt) ? 1 : 0;
+        }
+        s_sink = ok;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunSamplePolyCbd2Batch(byte[] seed, short[] poly)
+    {
+        int acc = 0;
+        for (int r = 0; r < 64; r++)
+        {
+            KeccakSponge.SamplePolyCBD_2(seed, poly);
+            acc += poly[0];
+        }
+        s_sink = acc;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -229,29 +343,15 @@ public sealed class ConstantTimeTests
         Array.Fill(positiveSeed, (byte)0x33);
         byte[] negativeHeavySeed = new byte[128];
         Array.Fill(negativeHeavySeed, (byte)0xCC);
+        byte[] workingSeed = new byte[128];
         short[] poly = new short[256];
 
-        AssertConstantTime(
-            () =>
-            {
-                int acc = 0;
-                for (int r = 0; r < 64; r++)
-                {
-                    KeccakSponge.SamplePolyCBD_2(positiveSeed, poly);
-                    acc += poly[0];
-                }
-                s_sink = acc;
-            },
-            () =>
-            {
-                int acc = 0;
-                for (int r = 0; r < 64; r++)
-                {
-                    KeccakSponge.SamplePolyCBD_2(negativeHeavySeed, poly);
-                    acc += poly[0];
-                }
-                s_sink = acc;
-            },
+        // Single target delegate + shared workingSeed address prevents dual-closure and
+        // distinct cache-line alignment bias on Zen 3/3+ CPUs (e.g., Ryzen 9 6900HX).
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(positiveSeed, 0, workingSeed, 0, 128),
+            () => Buffer.BlockCopy(negativeHeavySeed, 0, workingSeed, 0, 128),
+            () => RunSamplePolyCbd2Batch(workingSeed, poly),
             pairs: 1200);
     }
 
@@ -274,27 +374,15 @@ public sealed class ConstantTimeTests
         badTagFirst[0] ^= 0x01;
         byte[] badTagLast = (byte[])tag.Clone();
         badTagLast[15] ^= 0x01;
+        byte[] workingTag = new byte[16];
         byte[] outPt = new byte[256];
 
-        AssertConstantTime(
-            () =>
-            {
-                int ok = 0;
-                for (int r = 0; r < 32; r++)
-                {
-                    ok += cipher.Decrypt(ct, default, nonce, badTagFirst, outPt) ? 1 : 0;
-                }
-                s_sink = ok;
-            },
-            () =>
-            {
-                int ok = 0;
-                for (int r = 0; r < 32; r++)
-                {
-                    ok += cipher.Decrypt(ct, default, nonce, badTagLast, outPt) ? 1 : 0;
-                }
-                s_sink = ok;
-            },
+        // Use a single target delegate + shared workingTag address so both classes execute
+        // identical instruction/cache-line layouts on every CPU (including Zen 3 op-cache).
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(badTagFirst, 0, workingTag, 0, 16),
+            () => Buffer.BlockCopy(badTagLast, 0, workingTag, 0, 16),
+            () => RunAesGcmDecryptBatch(cipher, ct, nonce, workingTag, outPt),
             pairs: 1200);
     }
 

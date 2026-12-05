@@ -32,9 +32,17 @@ public sealed class XWing : IKeyEncapsulationMechanism, IDisposable
     public XWingKeyPair CreateKeyPair()
     {
         var sk = new SecureMemory(SecretKeyBytes);
-        byte[] pk = new byte[PublicKeyBytes];
-        GenerateKeyPair(pk, sk.Span);
-        return new XWingKeyPair(this, pk, sk);
+        try
+        {
+            byte[] pk = new byte[PublicKeyBytes];
+            GenerateKeyPair(pk, sk.Span);
+            return new XWingKeyPair(this, pk, sk);
+        }
+        catch
+        {
+            sk.Dispose();
+            throw;
+        }
     }
 
     public void GenerateKeyPair(Span<byte> publicKey, Span<byte> secretKey)
@@ -56,7 +64,7 @@ public sealed class XWing : IKeyEncapsulationMechanism, IDisposable
         }
     }
 
-    public void GenerateKeyPairDerand(
+    internal void GenerateKeyPairDerand(
         ReadOnlySpan<byte> seed,
         Span<byte> publicKey,
         Span<byte> secretKey)
@@ -109,7 +117,7 @@ public sealed class XWing : IKeyEncapsulationMechanism, IDisposable
         }
     }
 
-    public void EncapsulateDerand(
+    internal void EncapsulateDerand(
         ReadOnlySpan<byte> publicKey,
         ReadOnlySpan<byte> eseed,
         Span<byte> ciphertext,

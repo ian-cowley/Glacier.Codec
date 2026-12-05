@@ -545,9 +545,9 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
         Span<byte> rootOut)
     {
         int totalLeaves = 1 << _hp;
-        byte[] stackNodes = new byte[(_hp + 1) * _n];
-        int[] stackHeights = new int[_hp + 1];
-        uint[] stackIndices = new uint[_hp + 1];
+        Span<byte> stackNodes = stackalloc byte[(_hp + 1) * _n];
+        Span<int> stackHeights = stackalloc int[_hp + 1];
+        Span<uint> stackIndices = stackalloc uint[_hp + 1];
         int top = 0;
 
         Span<byte> treeAdrs = stackalloc byte[32];
@@ -563,7 +563,7 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
                 leaf.CopyTo(authOut.Slice(0, _n));
             }
 
-            leaf.CopyTo(stackNodes.AsSpan(top * _n, _n));
+            leaf.CopyTo(stackNodes.Slice(top * _n, _n));
             stackHeights[top] = 0;
             stackIndices[top] = leafIdx;
             top++;
@@ -573,13 +573,13 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
                 int z = stackHeights[top - 1] + 1;
                 uint parentIdx = stackIndices[top - 1] >> 1;
 
-                stackNodes.AsSpan((top - 2) * _n, _n).CopyTo(pair.Slice(0, _n));
-                stackNodes.AsSpan((top - 1) * _n, _n).CopyTo(pair.Slice(_n, _n));
+                stackNodes.Slice((top - 2) * _n, _n).CopyTo(pair.Slice(0, _n));
+                stackNodes.Slice((top - 1) * _n, _n).CopyTo(pair.Slice(_n, _n));
 
                 SetTypeAndClear(treeAdrs, AdrsTree);
                 SetTreeHeight(treeAdrs, (uint)z);
                 SetTreeIndex(treeAdrs, parentIdx);
-                H(pkSeed, treeAdrs, pair, stackNodes.AsSpan((top - 2) * _n, _n));
+                H(pkSeed, treeAdrs, pair, stackNodes.Slice((top - 2) * _n, _n));
 
                 stackHeights[top - 2] = z;
                 stackIndices[top - 2] = parentIdx;
@@ -587,12 +587,12 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
 
                 if (!authOut.IsEmpty && z < _hp && (parentIdx ^ (targetLeafIdx >> z)) == 1U)
                 {
-                    stackNodes.AsSpan((top - 1) * _n, _n).CopyTo(authOut.Slice(z * _n, _n));
+                    stackNodes.Slice((top - 1) * _n, _n).CopyTo(authOut.Slice(z * _n, _n));
                 }
             }
         }
 
-        stackNodes.AsSpan(0, _n).CopyTo(rootOut);
+        stackNodes.Slice(0, _n).CopyTo(rootOut);
     }
 
     private void ComputeForsTreeRootAndAuth(
@@ -606,73 +606,97 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
         Span<byte> rootOut)
     {
         int totalLeaves = 1 << _a;
-        byte[] stackNodes = new byte[(_a + 1) * _n];
-        int[] stackHeights = new int[_a + 1];
-        uint[] stackIndices = new uint[_a + 1];
+        Span<byte> stackNodes = stackalloc byte[(_a + 1) * _n];
+        Span<int> stackHeights = stackalloc int[_a + 1];
+        Span<uint> stackIndices = stackalloc uint[_a + 1];
         int top = 0;
 
         Span<byte> prfAdrs = stackalloc byte[32];
         Span<byte> nodeAdrs = stackalloc byte[32];
         Span<byte> sk = stackalloc byte[_n];
-        Span<byte> leaf = stackalloc byte[_n];
         Span<byte> pair = stackalloc byte[2 * _n];
+        Span<byte> batchLeaves = stackalloc byte[8 * _n];
+
+        baseAdrs.CopyTo(prfAdrs);
+        SetTypeAndClear(prfAdrs, AdrsForsPrf);
+        SetKeyPairAddress(prfAdrs, kp);
+
+        baseAdrs.CopyTo(nodeAdrs);
+        SetTypeAndClear(nodeAdrs, AdrsForsTree);
+        SetKeyPairAddress(nodeAdrs, kp);
+        SetTreeHeight(nodeAdrs, 0);
+
+        int batchWidth = KeccakBatched.IsAvx512Supported && totalLeaves >= 8
+            ? 8
+            : (KeccakBatched.IsAvx2Supported && totalLeaves >= 4 ? 4 : 1);
 
         try
         {
-            for (uint leafIdx = 0; leafIdx < (uint)totalLeaves; leafIdx++)
+            for (uint baseLeaf = 0; baseLeaf < (uint)totalLeaves; baseLeaf += (uint)batchWidth)
             {
-                baseAdrs.CopyTo(prfAdrs);
-                SetTypeAndClear(prfAdrs, AdrsForsPrf);
-                SetKeyPairAddress(prfAdrs, kp);
-                SetTreeIndex(prfAdrs, treeOffset + leafIdx);
-                Prf(pkSeed, skSeed, prfAdrs, sk);
-
-                baseAdrs.CopyTo(nodeAdrs);
-                SetTypeAndClear(nodeAdrs, AdrsForsTree);
-                SetKeyPairAddress(nodeAdrs, kp);
-                SetTreeHeight(nodeAdrs, 0);
-                SetTreeIndex(nodeAdrs, treeOffset + leafIdx);
-                F(pkSeed, nodeAdrs, sk, leaf);
-
-                if ((leafIdx ^ targetLeafIdx) == 1U)
+                if (batchWidth == 8)
                 {
-                    leaf.CopyTo(authOut.Slice(0, _n));
+                    KeccakBatched.SlhForsLeaves8x(pkSeed, skSeed, prfAdrs, nodeAdrs, _n, treeOffset + baseLeaf, batchLeaves);
+                }
+                else if (batchWidth == 4)
+                {
+                    KeccakBatched.SlhForsLeaves4x(pkSeed, skSeed, prfAdrs, nodeAdrs, _n, treeOffset + baseLeaf, batchLeaves);
+                }
+                else
+                {
+                    SetTreeIndex(prfAdrs, treeOffset + baseLeaf);
+                    Prf(pkSeed, skSeed, prfAdrs, sk);
+                    SetTreeHeight(nodeAdrs, 0);
+                    SetTreeIndex(nodeAdrs, treeOffset + baseLeaf);
+                    F(pkSeed, nodeAdrs, sk, batchLeaves.Slice(0, _n));
                 }
 
-                leaf.CopyTo(stackNodes.AsSpan(top * _n, _n));
-                stackHeights[top] = 0;
-                stackIndices[top] = leafIdx;
-                top++;
-
-                while (top >= 2 && stackHeights[top - 1] == stackHeights[top - 2])
+                for (int b = 0; b < batchWidth; b++)
                 {
-                    int z = stackHeights[top - 1] + 1;
-                    uint parentRelIdx = stackIndices[top - 1] >> 1;
-                    uint parentAbsIdx = (treeOffset >> z) + parentRelIdx;
+                    uint leafIdx = baseLeaf + (uint)b;
+                    ReadOnlySpan<byte> curLeaf = batchLeaves.Slice(b * _n, _n);
 
-                    stackNodes.AsSpan((top - 2) * _n, _n).CopyTo(pair.Slice(0, _n));
-                    stackNodes.AsSpan((top - 1) * _n, _n).CopyTo(pair.Slice(_n, _n));
-
-                    SetTreeHeight(nodeAdrs, (uint)z);
-                    SetTreeIndex(nodeAdrs, parentAbsIdx);
-                    H(pkSeed, nodeAdrs, pair, stackNodes.AsSpan((top - 2) * _n, _n));
-
-                    stackHeights[top - 2] = z;
-                    stackIndices[top - 2] = parentRelIdx;
-                    top--;
-
-                    if (z < _a && (parentRelIdx ^ (targetLeafIdx >> z)) == 1U)
+                    if ((leafIdx ^ targetLeafIdx) == 1U)
                     {
-                        stackNodes.AsSpan((top - 1) * _n, _n).CopyTo(authOut.Slice(z * _n, _n));
+                        curLeaf.CopyTo(authOut.Slice(0, _n));
+                    }
+
+                    curLeaf.CopyTo(stackNodes.Slice(top * _n, _n));
+                    stackHeights[top] = 0;
+                    stackIndices[top] = leafIdx;
+                    top++;
+
+                    while (top >= 2 && stackHeights[top - 1] == stackHeights[top - 2])
+                    {
+                        int z = stackHeights[top - 1] + 1;
+                        uint parentRelIdx = stackIndices[top - 1] >> 1;
+                        uint parentAbsIdx = (treeOffset >> z) + parentRelIdx;
+
+                        stackNodes.Slice((top - 2) * _n, _n).CopyTo(pair.Slice(0, _n));
+                        stackNodes.Slice((top - 1) * _n, _n).CopyTo(pair.Slice(_n, _n));
+
+                        SetTreeHeight(nodeAdrs, (uint)z);
+                        SetTreeIndex(nodeAdrs, parentAbsIdx);
+                        H(pkSeed, nodeAdrs, pair, stackNodes.Slice((top - 2) * _n, _n));
+
+                        stackHeights[top - 2] = z;
+                        stackIndices[top - 2] = parentRelIdx;
+                        top--;
+
+                        if (z < _a && (parentRelIdx ^ (targetLeafIdx >> z)) == 1U)
+                        {
+                            stackNodes.Slice((top - 1) * _n, _n).CopyTo(authOut.Slice(z * _n, _n));
+                        }
                     }
                 }
             }
 
-            stackNodes.AsSpan(0, _n).CopyTo(rootOut);
+            stackNodes.Slice(0, _n).CopyTo(rootOut);
         }
         finally
         {
             CryptographicOperations.ZeroMemory(sk);
+            CryptographicOperations.ZeroMemory(batchLeaves);
         }
     }
 
@@ -694,19 +718,11 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
         SetTypeAndClear(chainAdrs, AdrsWotsHash);
         SetKeyPairAddress(chainAdrs, kp);
 
-        byte[] tmp = new byte[_len * _n];
-        Span<byte> sk = stackalloc byte[_n];
+        Span<byte> tmp = stackalloc byte[_len * _n];
 
         try
         {
-            for (int i = 0; i < _len; i++)
-            {
-                SetChainAddress(skAdrs, (uint)i);
-                Prf(pkSeed, skSeed, skAdrs, sk);
-
-                SetChainAddress(chainAdrs, (uint)i);
-                Chain(sk, start: 0, steps: W - 1, pkSeed, chainAdrs, tmp.AsSpan(i * _n, _n));
-            }
+            KeccakBatched.SlhWotsPrfAndChainBatch(pkSeed, skSeed, skAdrs, chainAdrs, _n, _len, W - 1, tmp);
 
             baseAdrs.CopyTo(pkAdrs);
             SetTypeAndClear(pkAdrs, AdrsWotsPk);
@@ -715,7 +731,7 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(sk);
+            CryptographicOperations.ZeroMemory(tmp);
         }
     }
 
@@ -775,12 +791,12 @@ public sealed class SlhDsaShakeEngine : ISignatureAlgorithm
         SetTypeAndClear(chainAdrs, AdrsWotsHash);
         SetKeyPairAddress(chainAdrs, kp);
 
-        byte[] tmp = new byte[_len * _n];
+        Span<byte> tmp = stackalloc byte[_len * _n];
         for (int i = 0; i < _len; i++)
         {
             SetChainAddress(chainAdrs, (uint)i);
             int d = msgDigits[i];
-            Chain(sig.Slice(i * _n, _n), start: d, steps: (W - 1) - d, pkSeed, chainAdrs, tmp.AsSpan(i * _n, _n));
+            Chain(sig.Slice(i * _n, _n), start: d, steps: (W - 1) - d, pkSeed, chainAdrs, tmp.Slice(i * _n, _n));
         }
 
         baseAdrs.CopyTo(pkAdrs);

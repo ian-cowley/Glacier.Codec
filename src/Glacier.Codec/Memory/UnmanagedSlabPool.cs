@@ -1,6 +1,7 @@
 namespace Glacier.Codec.Memory;
 
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Threading;
@@ -36,6 +37,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
         public IntPtr Ptr;
         public CachelineAlignedBuffer? Buffer;
         public int Tier; // 1 = small, 2 = large, 3 = huge, 0 = oversized
+        public int LeaseToken;
         public int Next;
     }
 
@@ -50,6 +52,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
     private readonly int _maxSmallSlabs;
     private readonly int _maxLargeSlabs;
     private readonly int _maxHugeSlabs;
+    private readonly bool _isShared;
     private int _disposed;
 
     /// <summary>
@@ -63,7 +66,8 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
         var pool = new UnmanagedSlabPool(
             maxSmallSlabs: 256,
             maxLargeSlabs: Math.Max(64, concurrency),
-            maxHugeSlabs: Math.Max(64, concurrency));
+            maxHugeSlabs: Math.Max(64, concurrency),
+            isShared: true);
         // Prewarm managed shell wrappers with deferred native allocation:
         // 0 B native RAM consumed at startup AND 0 B GC heap allocations on first concurrent Rent!
         pool.PrewarmShells(
@@ -143,6 +147,11 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
     /// <param name="maxLargeSlabs">Maximum 1 MB slabs retained in cache.</param>
     /// <param name="maxHugeSlabs">Maximum 4 MB slabs retained in cache.</param>
     public UnmanagedSlabPool(int maxSmallSlabs = 256, int maxLargeSlabs = 64, int maxHugeSlabs = 64)
+        : this(maxSmallSlabs, maxLargeSlabs, maxHugeSlabs, isShared: false)
+    {
+    }
+
+    private UnmanagedSlabPool(int maxSmallSlabs, int maxLargeSlabs, int maxHugeSlabs, bool isShared)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSmallSlabs);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLargeSlabs);
@@ -151,6 +160,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
         _maxSmallSlabs = maxSmallSlabs;
         _maxLargeSlabs = maxLargeSlabs;
         _maxHugeSlabs = maxHugeSlabs;
+        _isShared = isShared;
 
         _smallSlabs = new CachelineAlignedBuffer?[maxSmallSlabs];
         _largeSlabs = new CachelineAlignedBuffer?[maxLargeSlabs];
@@ -169,7 +179,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public SlabLease Rent(int minimumSize)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minimumSize);
 
         if (minimumSize <= SmallSlabSize)
@@ -191,7 +201,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
             {
                 buf = new CachelineAlignedBuffer(SmallSlabSize, clear: true);
             }
-            return new SlabLease(this, buf, tier: 1, isPooled: true);
+            return new SlabLease(this, buf, tier: 1, isPooled: true, leaseToken: buf.BeginLease());
         }
 
         if (minimumSize <= LargeSlabSize)
@@ -213,7 +223,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
             {
                 buf = new CachelineAlignedBuffer(LargeSlabSize, clear: true);
             }
-            return new SlabLease(this, buf, tier: 2, isPooled: true);
+            return new SlabLease(this, buf, tier: 2, isPooled: true, leaseToken: buf.BeginLease());
         }
 
         if (minimumSize <= HugeSlabSize)
@@ -235,11 +245,12 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
             {
                 buf = new CachelineAlignedBuffer(HugeSlabSize, clear: true);
             }
-            return new SlabLease(this, buf, tier: 3, isPooled: true);
+            return new SlabLease(this, buf, tier: 3, isPooled: true, leaseToken: buf.BeginLease());
         }
 
         // Oversized buffer: allocate directly and free on disposal
-        return new SlabLease(this, new CachelineAlignedBuffer(minimumSize, clear: true), tier: 0, isPooled: false);
+        var oversized = new CachelineAlignedBuffer(minimumSize, clear: true);
+        return new SlabLease(this, oversized, tier: 0, isPooled: false, leaseToken: oversized.BeginLease());
     }
 
     /// <summary>
@@ -259,8 +270,9 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
 
         lock (_rawLock)
         {
-            if (_disposed != 0)
+            if (Volatile.Read(ref _disposed) != 0)
             {
+                lease.Buffer.TryEndLease(lease.LeaseToken);
                 lease.Buffer.Dispose();
                 throw new ObjectDisposedException(nameof(UnmanagedSlabPool));
             }
@@ -287,6 +299,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
                 Ptr = ptr,
                 Buffer = lease.Buffer,
                 Tier = lease.Tier,
+                LeaseToken = lease.LeaseToken,
                 Next = _rawBuckets[bucket]
             };
             _rawBuckets[bucket] = index;
@@ -344,6 +357,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
 
         CachelineAlignedBuffer? buf = null;
         int tier = 0;
+        int leaseToken = 0;
 
         lock (_rawLock)
         {
@@ -356,6 +370,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
                 {
                     buf = _rawEntries[curr].Buffer;
                     tier = _rawEntries[curr].Tier;
+                    leaseToken = _rawEntries[curr].LeaseToken;
                     if (prev < 0)
                     {
                         _rawBuckets[bucket] = _rawEntries[curr].Next;
@@ -370,6 +385,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
                         Ptr = IntPtr.Zero,
                         Buffer = null,
                         Tier = 0,
+                        LeaseToken = 0,
                         Next = _rawFreeList
                     };
                     _rawFreeList = curr;
@@ -383,31 +399,32 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
 
         if (buf != null)
         {
-            Return(buf, tier, isPooled: tier > 0);
+            Return(buf, tier, isPooled: tier > 0, leaseToken);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void Return(CachelineAlignedBuffer buffer, int tier, bool isPooled)
+    internal void Return(CachelineAlignedBuffer buffer, int tier, bool isPooled, int leaseToken)
     {
-        if (buffer == null) return;
+        if (buffer == null || !buffer.TryEndLease(leaseToken)) return;
+
+        if (!isPooled || Volatile.Read(ref _disposed) != 0)
+        {
+            // CachelineAlignedBuffer.Dispose scrubs owned memory before freeing; avoid redundant double-wipe.
+            buffer.Dispose();
+            return;
+        }
 
         if (buffer.Pointer != null)
         {
             ZeroMemoryChunked((byte*)buffer.Pointer, buffer.AllocatedBytes);
         }
 
-        if (_disposed != 0 || !isPooled)
-        {
-            buffer.Dispose();
-            return;
-        }
-
         if (tier == 1)
         {
             lock (_smallLock)
             {
-                if (_smallSlabTop < _maxSmallSlabs)
+                if (Volatile.Read(ref _disposed) == 0 && _smallSlabTop < _maxSmallSlabs)
                 {
                     _smallSlabs[_smallSlabTop++] = buffer;
                     return;
@@ -418,7 +435,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
         {
             lock (_largeLock)
             {
-                if (_largeSlabTop < _maxLargeSlabs)
+                if (Volatile.Read(ref _disposed) == 0 && _largeSlabTop < _maxLargeSlabs)
                 {
                     _largeSlabs[_largeSlabTop++] = buffer;
                     return;
@@ -429,7 +446,7 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
         {
             lock (_hugeLock)
             {
-                if (_hugeSlabTop < _maxHugeSlabs)
+                if (Volatile.Read(ref _disposed) == 0 && _hugeSlabTop < _maxHugeSlabs)
                 {
                     _hugeSlabs[_hugeSlabTop++] = buffer;
                     return;
@@ -455,6 +472,11 @@ public sealed unsafe class UnmanagedSlabPool : IDisposable
 
     public void Dispose()
     {
+        if (_isShared)
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             lock (_rawLock)
@@ -510,19 +532,22 @@ public ref struct SlabLease
     private readonly CachelineAlignedBuffer _buffer;
     private readonly int _tier;
     private readonly bool _isPooled;
+    private readonly int _leaseToken;
     private bool _disposed;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal SlabLease(UnmanagedSlabPool pool, CachelineAlignedBuffer buffer, int tier, bool isPooled)
+    internal SlabLease(UnmanagedSlabPool pool, CachelineAlignedBuffer buffer, int tier, bool isPooled, int leaseToken)
     {
         _pool = pool;
         _buffer = buffer;
         _tier = tier;
         _isPooled = isPooled;
+        _leaseToken = leaseToken;
         _disposed = false;
     }
 
     internal int Tier => _tier;
+    internal int LeaseToken => _leaseToken;
 
     public bool IsSmall => _tier == 1;
 
@@ -532,7 +557,7 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer;
         }
     }
@@ -543,7 +568,7 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer.Span;
         }
     }
@@ -556,7 +581,7 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer.PaddedSpan;
         }
     }
@@ -567,7 +592,7 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer.Pointer;
         }
     }
@@ -578,7 +603,7 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer.Length;
         }
     }
@@ -589,14 +614,14 @@ public ref struct SlabLease
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if (_disposed) ThrowDisposed();
+            if (_disposed || _buffer is null || !_buffer.IsActiveLease(_leaseToken)) ThrowDisposed();
             return _buffer.AllocatedBytes;
         }
     }
 
     /// <summary>
     /// Returns the rented slab back to its parent pool.
-    /// Strictly idempotent: multiple invocations safely no-op to prevent duplicate enqueueing.
+    /// Strictly idempotent across struct copies via an atomic pool-side lease generation token.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Dispose()
@@ -604,10 +629,11 @@ public ref struct SlabLease
         if (!_disposed && _buffer != null && _pool != null)
         {
             _disposed = true;
-            _pool.Return(_buffer, _tier, _isPooled);
+            _pool.Return(_buffer, _tier, _isPooled, _leaseToken);
         }
     }
 
+    [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(SlabLease));
 }

@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading;
 using Glacier.Codec.Hashing;
 using Glacier.Codec.Hardware;
 
@@ -13,7 +14,7 @@ using Glacier.Codec.Hardware;
 /// 1024-byte accumulator scrambling, and branchless short buffer finalization.
 /// Conforms 100% to the official xxHash3 specification and .NET System.IO.Hashing across seeded and unseeded modes.
 /// </summary>
-public unsafe class XxHash3Stream : IKeyedHasher
+public unsafe class XxHash3Stream : IStreamingHasher
 {
     private struct InternalBuffer256
     {
@@ -36,7 +37,7 @@ public unsafe class XxHash3Stream : IKeyedHasher
     private ulong _totalLength;
     private int _bufferedCount;
     private ulong _stripesInBlock;
-    private bool _disposed;
+    private int _disposed;
 
 #pragma warning disable CS0169
     private InternalBuffer256 _buffer;
@@ -87,10 +88,9 @@ public unsafe class XxHash3Stream : IKeyedHasher
                 _hasCustomSecret = false;
                 XxHash3.DeriveSecretFromSeed(secSpan, _seed);
             }
-            else if (key.Length >= XxHash3Constants.SecretSizeMin)
+            else if (key.Length == XxHash3Constants.SecretLengthBytes)
             {
-                int copyLen = Math.Min(key.Length, XxHash3Constants.SecretLengthBytes);
-                key.Slice(0, copyLen).CopyTo(secSpan);
+                key.CopyTo(secSpan);
                 _hasCustomSecret = true;
                 _seed = 0;
             }
@@ -102,7 +102,7 @@ public unsafe class XxHash3Stream : IKeyedHasher
             }
             else
             {
-                throw new ArgumentException($"Custom secret must be at least {XxHash3Constants.SecretSizeMin} bytes or 8-byte seed.", nameof(key));
+                throw new ArgumentException($"Key must be empty, an 8-byte seed, or a {XxHash3Constants.SecretLengthBytes}-byte xxHash3 secret.", nameof(key));
             }
         }
         Reset();
@@ -356,7 +356,7 @@ public unsafe class XxHash3Stream : IKeyedHasher
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             fixed (byte* pBuf = _buffer.Data)
             fixed (ulong* pAcc = _acc.Data)
@@ -366,7 +366,6 @@ public unsafe class XxHash3Stream : IKeyedHasher
                 CryptographicOperations.ZeroMemory(new Span<byte>(pAcc, XxHash3Constants.AccumulatorCount * sizeof(ulong)));
                 CryptographicOperations.ZeroMemory(new Span<byte>(pSec, XxHash3Constants.SecretLengthBytes));
             }
-            _disposed = true;
             GC.SuppressFinalize(this);
         }
     }
@@ -374,7 +373,7 @@ public unsafe class XxHash3Stream : IKeyedHasher
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             throw new ObjectDisposedException(GetType().Name);
         }

@@ -20,15 +20,15 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>Glacier.Codec.Gpu</PackageId>
-    <Version>1.2.3</Version>
+    <Version>1.3.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
-    <Description>Hardware-accelerated GPU cryptographic hashing and parallel nonce search engine for Glacier.Codec. Executes bare-metal CUDA PTX assembly directly via nvcuda.dll without CUDA Toolkit dependencies.</Description>
+    <Description>Hardware-accelerated GPU cryptographic hashing and parallel nonce search engine for Glacier.Codec. Executes bare-metal CUDA PTX (.version 8.4 / sm_75 via nvcuda) and zero-dependency Native AOT Direct3D 12 compute shaders via direct COM vtables (no Vortice or CUDA Toolkit dependencies).</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Codec</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ian-cowley/Glacier.Codec.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>gpu;cuda;ptx;cryptography;blake3;sha256;hashing;mining;proof-of-work;net10;glacier</PackageTags>
+    <PackageTags>gpu;cuda;ptx;d3d12;direct3d12;aot;cryptography;blake3;sha256;hashing;mining;proof-of-work;net10;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
@@ -43,16 +43,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Vortice.D3DCompiler" />
-    <PackageReference Include="Vortice.Direct3D12" />
-    <PackageReference Include="Vortice.DXGI" />
-  </ItemGroup>
-
-  <ItemGroup>
     <ProjectReference Include="..\Glacier.Codec\Glacier.Codec.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
     <EmbeddedResource Include="Shaders\*.ptx" />
     <EmbeddedResource Include="Shaders\*.hlsl" />
   </ItemGroup>

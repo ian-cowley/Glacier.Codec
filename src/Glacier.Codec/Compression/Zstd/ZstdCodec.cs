@@ -41,9 +41,30 @@ public sealed partial class ZstdCodec : ICompressionCodec
     }
 
     /// <summary>
-    /// Decompresses an RFC 8878 Zstandard frame into destination uncompressed buffer.
+    /// Decompresses all concatenated RFC 8878 Zstandard frames into destination uncompressed buffer;
+    /// skippable frames are skipped, and trailing non-frame bytes throw <see cref="InvalidDataException"/>.
     /// </summary>
     public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
+        => Decompress(source, destination, out _);
+
+    internal static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed)
+    {
+        if (source.IsEmpty) throw new InvalidDataException("Zstd frame is truncated: empty input.");
+
+        int src = 0;
+        int dst = 0;
+        while (src < source.Length)
+        {
+            int written = DecompressSingleFrame(source.Slice(src), destination.Slice(dst), out int frameConsumed);
+            src += frameConsumed;
+            dst = checked(dst + written);
+        }
+
+        bytesConsumed = src;
+        return dst;
+    }
+
+    private static int DecompressSingleFrame(ReadOnlySpan<byte> source, Span<byte> destination, out int consumed)
     {
         if (source.IsEmpty) throw new InvalidDataException("Zstd frame is truncated: empty input.");
         if (source.Length < 4) throw new InvalidDataException("Zstd frame too short.");
@@ -56,6 +77,7 @@ public sealed partial class ZstdCodec : ICompressionCodec
             if (source.Length < 8) throw new InvalidDataException("Truncated skippable frame.");
             uint skipSize = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(4, 4));
             if ((ulong)skipSize > (ulong)(source.Length - 8)) throw new InvalidDataException("Skippable frame exceeds bounds.");
+            consumed = 8 + (int)skipSize;
             return 0;
         }
 
@@ -66,10 +88,10 @@ public sealed partial class ZstdCodec : ICompressionCodec
         int src = 4;
         byte fhd = source[src++];
 
-        // Verify reserved bits
-        if ((fhd & 0x18) != 0)
+        // Verify reserved bit 3 only (RFC 8878 §3.1.1.1.1: bit 4 is Unused, reserved bits must be 0)
+        if ((fhd & 0x08) != 0)
         {
-            throw new InvalidDataException("Corrupted Zstd frame header descriptor: reserved bits non-zero.");
+            throw new InvalidDataException("Corrupted Zstd frame header descriptor: reserved bit is non-zero.");
         }
 
         int fcsFlag = (fhd >> 6) & 0x03;
@@ -97,7 +119,16 @@ public sealed partial class ZstdCodec : ICompressionCodec
         {
             int dictBytes = dictIdFlag == 1 ? 1 : (dictIdFlag == 2 ? 2 : 4);
             if (dictBytes > source.Length - src) throw new InvalidDataException("Truncated dict ID.");
+            uint dictId = dictBytes == 1
+                ? source[src]
+                : (dictBytes == 2
+                    ? BinaryPrimitives.ReadUInt16LittleEndian(source.Slice(src, 2))
+                    : BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(src, 4)));
             src += dictBytes;
+            if (dictId != 0)
+            {
+                throw new InvalidDataException($"Dictionary frames (Dictionary_ID=0x{dictId:X}) are not supported.");
+            }
         }
 
         ulong fcs = 0;
@@ -126,6 +157,12 @@ public sealed partial class ZstdCodec : ICompressionCodec
             }
         }
 
+        if (singleSegment)
+        {
+            windowSize = fcs;
+        }
+        int maxBlockSize = (int)Math.Min(windowSize, (ulong)ZstdConstants.MaxBlockSize);
+
         int dst = 0;
         var seqExec = new SequenceExecutor();
         Span<HuffmanTableEntry> huffTable = stackalloc HuffmanTableEntry[2048];
@@ -137,6 +174,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
         Span<FseTableEntry> tableML = stackalloc FseTableEntry[512];
         int llAccuracy = 0, ofAccuracy = 0, mlAccuracy = 0;
         bool hasLL = false, hasOF = false, hasML = false;
+        bool llIsPredefined = false, ofIsPredefined = false, mlIsPredefined = false;
+
+        using var literalsSlab = UnmanagedSlabPool.Shared.Rent(Math.Max(maxBlockSize, 1024));
 
         // Decompress blocks
         bool isLastBlock = false;
@@ -161,9 +201,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
                 throw new InvalidDataException("Encountered reserved block type (3).");
             }
 
-            if (blockSize > ZstdConstants.MaxBlockSize)
+            if (blockSize > maxBlockSize)
             {
-                throw new InvalidDataException($"Block size ({blockSize}) exceeds maximum allowed window limit (128 KB).");
+                throw new InvalidDataException($"Block size ({blockSize}) exceeds frame block size limit ({maxBlockSize}).");
             }
 
             int payloadSize = blockType == ZstdConstants.BlockTypeRle ? 1 : blockSize;
@@ -191,23 +231,34 @@ public sealed partial class ZstdCodec : ICompressionCodec
             }
             else if (blockType == ZstdConstants.BlockTypeCompressed)
             {
+                int blockStartDst = dst;
                 DecodeCompressedBlock(
                     blockPayload,
+                    literalsSlab.Span,
+                    maxBlockSize,
                     destination,
                     ref dst,
                     ref seqExec,
+                    windowSize,
                     huffTable,
                     ref huffMaxBits,
                     ref hasHuffTable,
                     tableLL,
                     ref llAccuracy,
                     ref hasLL,
+                    ref llIsPredefined,
                     tableOF,
                     ref ofAccuracy,
                     ref hasOF,
+                    ref ofIsPredefined,
                     tableML,
                     ref mlAccuracy,
-                    ref hasML);
+                    ref hasML,
+                    ref mlIsPredefined);
+                if (dst - blockStartDst > maxBlockSize)
+                {
+                    throw new InvalidDataException($"Decompressed block size ({dst - blockStartDst}) exceeds frame block size limit ({maxBlockSize}).");
+                }
             }
         }
 
@@ -227,32 +278,40 @@ public sealed partial class ZstdCodec : ICompressionCodec
             uint calculated = (uint)(hash64 & 0xFFFFFFFF);
             if (expected != calculated)
             {
+                destination.Slice(0, dst).Clear();
                 throw new InvalidDataException($"Zstd content checksum validation failed: expected 0x{expected:X8}, got 0x{calculated:X8}.");
             }
         }
 
+        consumed = src;
         return dst;
     }
 
-    private static void DecodeCompressedBlock(
+    internal static void DecodeCompressedBlock(
         ReadOnlySpan<byte> block,
+        Span<byte> literalsScratch,
+        int maxBlockSize,
         Span<byte> destination,
         ref int dst,
         ref SequenceExecutor seqExec,
+        ulong windowSize,
         Span<HuffmanTableEntry> huffTable,
         ref int huffMaxBits,
         ref bool hasHuffTable,
         Span<FseTableEntry> tableLL,
         ref int llAccuracy,
         ref bool hasLL,
+        ref bool llIsPredefined,
         Span<FseTableEntry> tableOF,
         ref int ofAccuracy,
         ref bool hasOF,
+        ref bool ofIsPredefined,
         Span<FseTableEntry> tableML,
         ref int mlAccuracy,
-        ref bool hasML)
+        ref bool hasML,
+        ref bool mlIsPredefined)
     {
-        if (block.IsEmpty) return;
+        if (block.IsEmpty) throw new InvalidDataException("Truncated empty Zstd compressed block.");
 
         // 1. Parse Literals Section Header
         byte litHeader = block[0];
@@ -313,13 +372,12 @@ public sealed partial class ZstdCodec : ICompressionCodec
             }
         }
 
-        if (regSize > ZstdConstants.MaxBlockSize)
+        if (regSize > maxBlockSize)
         {
-            throw new InvalidDataException($"Zstd literals size ({regSize}) exceeds maximum block size ({ZstdConstants.MaxBlockSize}).");
+            throw new InvalidDataException($"Zstd literals size ({regSize}) exceeds block size limit ({maxBlockSize}).");
         }
 
-        using var slab = UnmanagedSlabPool.Shared.Rent(Math.Max(regSize, 1024));
-        Span<byte> literals = slab.Span.Slice(0, regSize);
+        Span<byte> literals = literalsScratch.Slice(0, regSize);
 
         int litDataOffset = litHeaderBytes;
 
@@ -361,6 +419,10 @@ public sealed partial class ZstdCodec : ICompressionCodec
             if (!hasHuffTable)
             {
                 throw new InvalidDataException("Treeless literals block cannot appear before a Huffman table description.");
+            }
+            if (compSize == 0)
+            {
+                throw new InvalidDataException("Empty treeless literals block.");
             }
             if (compSize > block.Length - litDataOffset) throw new InvalidDataException("Truncated treeless literals block.");
             ReadOnlySpan<byte> streamsPayload = block.Slice(litDataOffset, compSize);
@@ -412,6 +474,10 @@ public sealed partial class ZstdCodec : ICompressionCodec
 
         if (numSequences == 0)
         {
+            if (seqOffset != seqSection.Length)
+            {
+                throw new InvalidDataException("Corrupted Zstd sequences section: trailing bytes after zero-sequence header.");
+            }
             if (literals.Length > destination.Length - dst) throw new InvalidDataException("Destination buffer overflow.");
             literals.CopyTo(destination.Slice(dst));
             dst += literals.Length;
@@ -430,9 +496,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
         // Setup LL Table
         if (llMode == 0)
         {
-            FseDecoder.PredefinedLiteralLengthsTable.CopyTo(tableLL);
             llAccuracy = 6;
             hasLL = true;
+            llIsPredefined = true;
         }
         else if (llMode == 1)
         {
@@ -442,12 +508,14 @@ public sealed partial class ZstdCodec : ICompressionCodec
             FseDecoder.BuildRleTable(llSym, tableLL.Slice(0, 1));
             llAccuracy = 0;
             hasLL = true;
+            llIsPredefined = false;
         }
         else if (llMode == 2)
         {
             int hBytes = FseDecoder.ReadTable(seqSection.Slice(seqOffset), 35, 9, tableLL, out llAccuracy);
             seqOffset += hBytes;
             hasLL = true;
+            llIsPredefined = false;
         }
         else if (!hasLL)
         {
@@ -457,9 +525,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
         // Setup OF Table
         if (ofMode == 0)
         {
-            FseDecoder.PredefinedOffsetsTable.CopyTo(tableOF);
             ofAccuracy = 5;
             hasOF = true;
+            ofIsPredefined = true;
         }
         else if (ofMode == 1)
         {
@@ -469,12 +537,14 @@ public sealed partial class ZstdCodec : ICompressionCodec
             FseDecoder.BuildRleTable(ofSym, tableOF.Slice(0, 1));
             ofAccuracy = 0;
             hasOF = true;
+            ofIsPredefined = false;
         }
         else if (ofMode == 2)
         {
             int hBytes = FseDecoder.ReadTable(seqSection.Slice(seqOffset), 31, 8, tableOF, out ofAccuracy);
             seqOffset += hBytes;
             hasOF = true;
+            ofIsPredefined = false;
         }
         else if (!hasOF)
         {
@@ -484,9 +554,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
         // Setup ML Table
         if (mlMode == 0)
         {
-            FseDecoder.PredefinedMatchLengthsTable.CopyTo(tableML);
             mlAccuracy = 6;
             hasML = true;
+            mlIsPredefined = true;
         }
         else if (mlMode == 1)
         {
@@ -496,19 +566,29 @@ public sealed partial class ZstdCodec : ICompressionCodec
             FseDecoder.BuildRleTable(mlSym, tableML.Slice(0, 1));
             mlAccuracy = 0;
             hasML = true;
+            mlIsPredefined = false;
         }
         else if (mlMode == 2)
         {
             int hBytes = FseDecoder.ReadTable(seqSection.Slice(seqOffset), 52, 9, tableML, out mlAccuracy);
             seqOffset += hBytes;
             hasML = true;
+            mlIsPredefined = false;
         }
         else if (!hasML)
         {
             throw new InvalidDataException("Repeat_Mode for Match_Lengths used without prior table.");
         }
 
+        ReadOnlySpan<FseTableEntry> activeLL = llIsPredefined ? FseDecoder.PredefinedLiteralLengthsTable : tableLL;
+        ReadOnlySpan<FseTableEntry> activeOF = ofIsPredefined ? FseDecoder.PredefinedOffsetsTable : tableOF;
+        ReadOnlySpan<FseTableEntry> activeML = mlIsPredefined ? FseDecoder.PredefinedMatchLengthsTable : tableML;
+
         // 3. Decode Backward Bitstream for Sequences
+        if (seqOffset >= seqSection.Length)
+        {
+            throw new InvalidDataException("Truncated Zstd sequence bitstream: missing end-mark byte.");
+        }
         var bitReader = new ZstdBitReader(seqSection.Slice(seqOffset));
 
         uint stateLL = bitReader.ReadBits(llAccuracy);
@@ -519,9 +599,9 @@ public sealed partial class ZstdCodec : ICompressionCodec
 
         for (int i = 0; i < numSequences; i++)
         {
-            byte ofCode = tableOF[(int)stateOF].Symbol;
-            byte mlCode = tableML[(int)stateML].Symbol;
-            byte llCode = tableLL[(int)stateLL].Symbol;
+            byte ofCode = activeOF[(int)stateOF].Symbol;
+            byte mlCode = activeML[(int)stateML].Symbol;
+            byte llCode = activeLL[(int)stateLL].Symbol;
 
             if (ofCode >= 31 || mlCode > 52 || llCode > 35)
             {
@@ -551,12 +631,17 @@ public sealed partial class ZstdCodec : ICompressionCodec
             // Update FSE states in strict order: LL -> ML -> OF
             if (i < numSequences - 1)
             {
-                stateLL = tableLL[(int)stateLL].NewState + bitReader.ReadBits(tableLL[(int)stateLL].NumBits);
-                stateML = tableML[(int)stateML].NewState + bitReader.ReadBits(tableML[(int)stateML].NumBits);
-                stateOF = tableOF[(int)stateOF].NewState + bitReader.ReadBits(tableOF[(int)stateOF].NumBits);
+                stateLL = activeLL[(int)stateLL].NewState + bitReader.ReadBits(activeLL[(int)stateLL].NumBits);
+                stateML = activeML[(int)stateML].NewState + bitReader.ReadBits(activeML[(int)stateML].NumBits);
+                stateOF = activeOF[(int)stateOF].NewState + bitReader.ReadBits(activeOF[(int)stateOF].NumBits);
             }
 
-            seqExec.Execute(literals, ref litIdx, literalLength, matchLength, offset, destination, ref dst);
+            seqExec.Execute(literals, ref litIdx, literalLength, matchLength, offset, destination, ref dst, windowSize);
+        }
+
+        if (!bitReader.IsFinished)
+        {
+            throw new InvalidDataException("Corrupted Zstd sequence bitstream: trailing unconsumed bits remain.");
         }
 
         // 4. Copy remaining trailing literals
@@ -571,11 +656,19 @@ public sealed partial class ZstdCodec : ICompressionCodec
 }
 
 /// <summary>
-/// Stateful, zero-allocation streaming Zstandard compressor.
+/// Zero-allocation chunk-framed Zstandard compressor (encodes each chunk as an independent standalone Zstd frame).
+/// For stateful multi-chunk compression with a single frame header, cross-block history, and End-of-Frame trailer,
+/// use <see cref="ZstdEncoderStream"/>.
 /// </summary>
 public sealed class ZstdStreamCompressor : IStreamingCompressor
 {
+    private readonly ZstdCompressionLevel _level;
     private bool _isDisposed;
+
+    public ZstdStreamCompressor(ZstdCompressionLevel level = ZstdCompressionLevel.Default)
+    {
+        _level = level;
+    }
 
     /// <inheritdoc />
     public void Reset()
@@ -587,7 +680,7 @@ public sealed class ZstdStreamCompressor : IStreamingCompressor
     public int CompressChunk(ReadOnlySpan<byte> source, Span<byte> destination, bool isFinalChunk)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
-        return ZstdCodec.Compress(source, destination);
+        return ZstdCodec.Compress(source, destination, _level);
     }
 
     /// <inheritdoc />
@@ -604,7 +697,8 @@ public sealed class ZstdStreamCompressor : IStreamingCompressor
 }
 
 /// <summary>
-/// Stateful, zero-allocation streaming Zstandard decompressor.
+/// Zero-allocation chunk-framed Zstandard decompressor (decodes complete concatenated Zstd frames per call).
+/// For arbitrary byte-at-a-time or split-frame streaming decompression, use <see cref="ZstdDecoderStream"/>.
 /// </summary>
 public sealed class ZstdStreamDecompressor : IStreamingDecompressor
 {
@@ -620,9 +714,7 @@ public sealed class ZstdStreamDecompressor : IStreamingDecompressor
     public int DecompressChunk(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
-        int written = ZstdCodec.Decompress(source, destination);
-        bytesConsumed = source.Length;
-        return written;
+        return ZstdCodec.Decompress(source, destination, out bytesConsumed);
     }
 
     /// <inheritdoc />

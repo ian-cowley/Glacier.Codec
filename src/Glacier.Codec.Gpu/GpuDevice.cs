@@ -22,6 +22,7 @@ public sealed class GpuDevice : IDisposable
     public int MultiprocessorCount => _smCount;
     public long TotalMemoryBytes => _totalMemoryBytes;
     public IntPtr ContextHandle => _context;
+    internal bool IsDisposed => _disposed;
 
     private GpuDevice(int ordinal, IntPtr context, string name, string cc, int smCount, long memBytes)
     {

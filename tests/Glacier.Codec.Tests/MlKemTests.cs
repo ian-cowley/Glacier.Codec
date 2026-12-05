@@ -22,6 +22,7 @@ public class MlKemTests
         // Verify ek prefix (32 bytes)
         string expectedEkPrefix = "28C793778741B80B02B4339F2AA4347255B099F17264E1B8CC0A2C7C2A1A79F7";
         Assert.Equal(expectedEkPrefix, Convert.ToHexString(ek.AsSpan(0, 32)));
+        Assert.Equal("4158F6AFB5E516C99F1DA07DA8C651348422B17C1F4E9A08AD73FB1F91249B3E", Convert.ToHexString(SHA256.HashData(ek)));
 
         // Verify ek suffix (rho, 32 bytes)
         string expectedEkSuffix = "6473D3C159D3AFB4B687B40DFBF371A9C2644B605187B71A14BC4C8678FE8247";
@@ -72,11 +73,20 @@ public class MlKemTests
         byte[] ss = new byte[MlKem768.SharedSecretBytes];
 
         MlKemEngine.MlKem768.EncapsulateDerand(ek, m, ct, ss);
+        Assert.Equal("E2D8FA17695CD9179D8BD301EC65913E508A806526637FEDAD60035872D8FB0E", Convert.ToHexString(SHA256.HashData(ct)));
+        Assert.Equal("B3847AD7D335B45D334820BAEA8190418E60ABE99E7AC38DEADC003A71FDCE7A", Convert.ToHexString(ss));
 
         // Decapsulate
         byte[] decapsSs = new byte[32];
         MlKemEngine.MlKem768.Decapsulate(dk, ct, decapsSs);
         Assert.True(ss.AsSpan().SequenceEqual(decapsSs));
+
+        // Implicit rejection verified against OpenSSL 3.5.7
+        byte[] badCt = (byte[])ct.Clone();
+        badCt[0] ^= 0x01;
+        byte[] rejSs = new byte[32];
+        MlKemEngine.MlKem768.Decapsulate(dk, badCt, rejSs);
+        Assert.Equal("18BA3E3B68C53476B5340F452ABF74B1B932C8B9F9E59D64A167AB62867CC3A1", Convert.ToHexString(rejSs));
     }
 
     [Fact]
@@ -93,6 +103,7 @@ public class MlKemTests
         // Verify ek prefix (32 bytes)
         string expectedEkPrefix = "8D0923CA8A2DA2B4146EC25321122B8A5AA8AFE0C03415273008A46EE83031E9";
         Assert.Equal(expectedEkPrefix, Convert.ToHexString(ek.AsSpan(0, 32)));
+        Assert.Equal("B78619E4FCEEEB86DEE3FEDB945ECA6DA61DAE312771EF8FA871951D391BD7B6", Convert.ToHexString(SHA256.HashData(ek)));
 
         // Verify ek suffix (rho, 32 bytes)
         string expectedEkSuffix = "9669A8B93290EB92E78F6ADFF23E89F57F3890753B51F12F3F3A8A654E677847";

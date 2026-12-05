@@ -3,6 +3,7 @@ namespace Glacier.Codec.Cryptography.ChaCha20Poly1305;
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 
 /// <summary>
 /// Pure constant-time 64-bit limb arithmetic kernel for Poly1305 (RFC 8439).
@@ -128,6 +129,7 @@ internal static class Poly1305Kernel
             ulong m0 = BinaryPrimitives.ReadUInt64LittleEndian(partial.Slice(0, 8));
             ulong m1 = BinaryPrimitives.ReadUInt64LittleEndian(partial.Slice(8, 8));
             ProcessBlock(ref h0, ref h1, ref h2, m0, m1, padBit: 0, r0, r1, s1);
+            CryptographicOperations.ZeroMemory(partial);
         }
 
         FinalizeTag(ref h0, ref h1, ref h2, key, tag);

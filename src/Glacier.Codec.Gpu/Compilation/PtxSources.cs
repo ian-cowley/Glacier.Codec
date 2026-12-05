@@ -14,14 +14,14 @@ public static class PtxSources
     private static readonly Lazy<byte[]> _blake3Ptx = new(() => LoadResource("blake3_kernel.ptx"));
 
     /// <summary>
-    /// Gets the null-terminated UTF-8 PTX image for the SHA-256 batch and nonce kernels.
+    /// Gets a defensive copy of the null-terminated UTF-8 PTX image for the SHA-256 batch and nonce kernels.
     /// </summary>
-    public static byte[] Sha256Ptx => _sha256Ptx.Value;
+    public static byte[] Sha256Ptx => (byte[])_sha256Ptx.Value.Clone();
 
     /// <summary>
-    /// Gets the null-terminated UTF-8 PTX image for the BLAKE3 batch and nonce kernels.
+    /// Gets a defensive copy of the null-terminated UTF-8 PTX image for the BLAKE3 batch and nonce kernels.
     /// </summary>
-    public static byte[] Blake3Ptx => _blake3Ptx.Value;
+    public static byte[] Blake3Ptx => (byte[])_blake3Ptx.Value.Clone();
 
     private static byte[] LoadResource(string resourceName)
     {

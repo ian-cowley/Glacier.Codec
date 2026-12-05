@@ -14,7 +14,7 @@ internal static class Argon2idKernel
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void MixBlock(ulong* dest, ulong* x, ulong* y)
     {
-        if (CpuCapabilities.HasAvx2)
+        if (CpuCapabilities.HasAvx2 && BitConverter.IsLittleEndian)
         {
             Argon2idKernelAvx2.MixBlock(dest, x, y);
         }
@@ -27,7 +27,7 @@ internal static class Argon2idKernel
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void MixBlockXor(ulong* dest, ulong* x, ulong* y)
     {
-        if (CpuCapabilities.HasAvx2)
+        if (CpuCapabilities.HasAvx2 && BitConverter.IsLittleEndian)
         {
             Argon2idKernelAvx2.MixBlockXor(dest, x, y);
         }
@@ -52,22 +52,29 @@ internal static class Argon2idKernel
         ulong batchIndex)
     {
         ulong* input = stackalloc ulong[128];
-        new Span<ulong>(input, 128).Clear();
-
-        input[0] = pass;
-        input[1] = lane;
-        input[2] = slice;
-        input[3] = totalBlocks;
-        input[4] = totalPasses;
-        input[5] = type;
-        input[6] = batchIndex + 1; // 1-based counter
-
         ulong* zero = stackalloc ulong[128];
-        new Span<ulong>(zero, 128).Clear();
-
         ulong* temp = stackalloc ulong[128];
-        MixBlock(temp, zero, input);
-        MixBlock(addressBlock, zero, temp);
+        try
+        {
+            new Span<ulong>(input, 128).Clear();
+            new Span<ulong>(zero, 128).Clear();
+
+            input[0] = pass;
+            input[1] = lane;
+            input[2] = slice;
+            input[3] = totalBlocks;
+            input[4] = totalPasses;
+            input[5] = type;
+            input[6] = batchIndex + 1; // 1-based counter
+
+            MixBlock(temp, zero, input);
+            MixBlock(addressBlock, zero, temp);
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(new Span<byte>(input, 1024));
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(new Span<byte>(temp, 1024));
+        }
     }
 
     /// <summary>

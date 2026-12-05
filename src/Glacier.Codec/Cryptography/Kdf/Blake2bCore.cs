@@ -147,8 +147,27 @@ internal struct Blake2bCore
     public static void ComputeHash(ReadOnlySpan<byte> data, Span<byte> destination, int digestLength)
     {
         var blake = new Blake2bCore(digestLength);
-        blake.Update(data);
-        blake.Finalize(destination);
+        try
+        {
+            blake.Update(data);
+            blake.Finalize(destination);
+        }
+        finally
+        {
+            blake.Clear();
+        }
+    }
+
+    public unsafe void Clear()
+    {
+        _h0 = 0; _h1 = 0; _h2 = 0; _h3 = 0;
+        _h4 = 0; _h5 = 0; _h6 = 0; _h7 = 0;
+        _t0 = 0; _t1 = 0;
+        _bufferLength = 0;
+        fixed (byte* bufPtr = _buffer)
+        {
+            CryptographicOperations.ZeroMemory(new Span<byte>(bufPtr, BlockSize));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -164,7 +183,20 @@ internal struct Blake2bCore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private unsafe void Compress(byte* block, bool isLastBlock)
     {
-        ulong* m = (ulong*)block;
+        ulong* mBeScratch = stackalloc ulong[16];
+        ulong* m;
+        if (BitConverter.IsLittleEndian)
+        {
+            m = (ulong*)block;
+        }
+        else
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                mBeScratch[i] = BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(block + (i * 8), 8));
+            }
+            m = mBeScratch;
+        }
 
         ulong v0 = _h0, v1 = _h1, v2 = _h2, v3 = _h3;
         ulong v4 = _h4, v5 = _h5, v6 = _h6, v7 = _h7;
@@ -196,6 +228,11 @@ internal struct Blake2bCore
         _h5 ^= v5 ^ v13;
         _h6 ^= v6 ^ v14;
         _h7 ^= v7 ^ v15;
+
+        if (!BitConverter.IsLittleEndian)
+        {
+            CryptographicOperations.ZeroMemory(new Span<byte>(mBeScratch, 128));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

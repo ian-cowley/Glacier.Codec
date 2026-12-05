@@ -42,7 +42,11 @@ public static class Aes256Gcm
         out int bytesWritten,
         ReadOnlySpan<byte> associatedData = default)
     {
-        if (ciphertext.Length < plaintext.Length || tag.Length < Aes256GcmCipher.TagSize)
+        if (key.Length != Aes256GcmCipher.KeySize ||
+            nonce.Length != Aes256GcmCipher.NonceSize ||
+            ciphertext.Length < plaintext.Length ||
+            tag.Length < Aes256GcmCipher.TagSize ||
+            (plaintext.Overlaps(ciphertext, out int offset) && offset != 0))
         {
             bytesWritten = 0;
             return false;

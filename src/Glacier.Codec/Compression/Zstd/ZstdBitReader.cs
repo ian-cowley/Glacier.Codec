@@ -178,9 +178,9 @@ public ref struct ZstdBitWriter
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void AddBits(uint value, int count)
+    public bool TryAddBits(uint value, int count)
     {
-        if (count == 0) return;
+        if (count == 0) return true;
         ulong masked = value & ((1UL << count) - 1UL);
         _container |= masked << _bitCount;
         _bitCount += count;
@@ -189,30 +189,55 @@ public ref struct ZstdBitWriter
         {
             if (_bytePos >= _destination.Length)
             {
-                throw new ArgumentException("Zstd bitstream destination buffer overflow.");
+                return false;
             }
             _destination[_bytePos++] = (byte)_container;
             _container >>= 8;
             _bitCount -= 8;
         }
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int Finish()
+    public void AddBits(uint value, int count)
     {
-        // Append mandatory RFC 8878 end-of-stream sentinel '1' bit
-        AddBits(1U, 1);
+        if (!TryAddBits(value, count))
+        {
+            throw new ArgumentException("Zstd bitstream destination buffer overflow.");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryFinish(out int bytesWritten)
+    {
+        if (!TryAddBits(1U, 1))
+        {
+            bytesWritten = 0;
+            return false;
+        }
         if (_bitCount > 0)
         {
             if (_bytePos >= _destination.Length)
             {
-                throw new ArgumentException("Zstd bitstream destination buffer overflow.");
+                bytesWritten = 0;
+                return false;
             }
             _destination[_bytePos++] = (byte)_container;
             _container = 0;
             _bitCount = 0;
         }
-        return _bytePos;
+        bytesWritten = _bytePos;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int Finish()
+    {
+        if (!TryFinish(out int written))
+        {
+            throw new ArgumentException("Zstd bitstream destination buffer overflow.");
+        }
+        return written;
     }
 }
 

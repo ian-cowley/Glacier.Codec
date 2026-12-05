@@ -47,7 +47,8 @@ public static class Aes256GcmSiv
         ReadOnlySpan<byte> associatedData = default)
     {
         if (key.Length != KeySize || nonce.Length != NonceSize ||
-            ciphertext.Length < plaintext.Length || tag.Length < TagSize)
+            ciphertext.Length < plaintext.Length || tag.Length < TagSize ||
+            (plaintext.Overlaps(ciphertext, out int offset) && offset != 0))
         {
             bytesWritten = 0;
             return false;

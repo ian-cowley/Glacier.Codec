@@ -15,11 +15,15 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
 {
     public const int CachelineAlignment = 64;
 
+    private const int OwnsMemoryFlag = 1;
+    private const int DisposedFlag = 2;
+
     private void* _pointer;
     private readonly int _length;
     private readonly nuint _allocatedBytes;
-    private readonly bool _ownsMemory;
-    private int _disposed;
+    private int _flags;
+    private int _nextLeaseToken;
+    private int _activeLeaseToken;
 
     /// <summary>
     /// Allocates unmanaged memory aligned to 64 bytes.
@@ -31,7 +35,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(byteLength);
         _length = byteLength;
-        _ownsMemory = true;
+        _flags = OwnsMemoryFlag;
 
         // Pad allocation size to a multiple of 64 bytes to prevent SIMD load overruns
         _allocatedBytes = ((nuint)byteLength + 63) & ~(nuint)63;
@@ -47,7 +51,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(byteLength);
         _length = byteLength;
-        _ownsMemory = true;
+        _flags = OwnsMemoryFlag;
         _allocatedBytes = ((nuint)byteLength + 63) & ~(nuint)63;
         if (!deferNativeAllocation)
         {
@@ -91,7 +95,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
         _pointer = pointer;
         _length = byteLength;
         _allocatedBytes = (nuint)byteLength;
-        _ownsMemory = ownsMemory;
+        _flags = ownsMemory ? OwnsMemoryFlag : 0;
     }
 
     /// <summary>Raw unmanaged pointer aligned to 64 bytes.</summary>
@@ -100,7 +104,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            ObjectDisposedException.ThrowIf((Volatile.Read(ref _flags) & DisposedFlag) != 0, this);
             return _pointer;
         }
     }
@@ -113,6 +117,27 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
 
     /// <summary>True if the buffer pointer is aligned to a 64-byte boundary.</summary>
     public bool IsAlignedTo64Bytes => _pointer == null || ((nuint)_pointer & (CachelineAlignment - 1)) == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int BeginLease()
+    {
+        int next;
+        do
+        {
+            next = Interlocked.Increment(ref _nextLeaseToken);
+        } while (next == 0);
+
+        Volatile.Write(ref _activeLeaseToken, next);
+        return next;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsActiveLease(int token)
+        => token != 0 && Volatile.Read(ref _activeLeaseToken) == token;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryEndLease(int token)
+        => token != 0 && Interlocked.CompareExchange(ref _activeLeaseToken, 0, token) == token;
 
     /// <summary>Direct access to the underlying <see cref="Span{T}"/>.</summary>
     public Span<byte> Span
@@ -137,7 +162,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            ObjectDisposedException.ThrowIf((Volatile.Read(ref _flags) & DisposedFlag) != 0, this);
             if (_allocatedBytes == 0 || _pointer == null)
             {
                 return Span<byte>.Empty;
@@ -152,7 +177,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override Span<byte> GetSpan()
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ObjectDisposedException.ThrowIf((Volatile.Read(ref _flags) & DisposedFlag) != 0, this);
         if (_length == 0 || _pointer == null)
         {
             return Span<byte>.Empty;
@@ -165,7 +190,7 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override MemoryHandle Pin(int elementIndex = 0)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ObjectDisposedException.ThrowIf((Volatile.Read(ref _flags) & DisposedFlag) != 0, this);
         if (_length == 0 && elementIndex == 0)
         {
             return new MemoryHandle(null);
@@ -192,10 +217,13 @@ public sealed unsafe class CachelineAlignedBuffer : MemoryManager<byte>, IMemory
     /// <summary>Disposes the unmanaged memory buffer.</summary>
     protected override void Dispose(bool disposing)
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        int priorFlags = Interlocked.Or(ref _flags, DisposedFlag);
+        if ((priorFlags & DisposedFlag) == 0)
         {
-            if (_ownsMemory && _pointer != null)
+            Volatile.Write(ref _activeLeaseToken, 0);
+            if ((priorFlags & OwnsMemoryFlag) != 0 && _pointer != null)
             {
+                UnmanagedSlabPool.ZeroMemoryChunked((byte*)_pointer, _allocatedBytes);
                 NativeMemory.AlignedFree(_pointer);
                 _pointer = null;
             }

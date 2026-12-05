@@ -187,18 +187,20 @@ internal static unsafe class Aes256GcmSivKernel
         Span<byte> authKey = stackalloc byte[16];
         Span<byte> encKey = stackalloc byte[32];
         Span<byte> encRoundKeys = stackalloc byte[240];
+        Span<byte> expectedTagCopy = stackalloc byte[16];
         Span<byte> computedTag = stackalloc byte[16];
         try
         {
+            expectedTag.Slice(0, 16).CopyTo(expectedTagCopy);
             DeriveMessageKeys(kgkRoundKeys, nonce, authKey, encKey);
             AesGcmKernel.ExpandKey(encKey, encRoundKeys);
 
-            CtrCrypt(encRoundKeys, expectedTag, ciphertext, plaintext);
+            CtrCrypt(encRoundKeys, expectedTagCopy, ciphertext, plaintext);
 
             ReadOnlySpan<byte> ptSlice = plaintext.Slice(0, ciphertext.Length);
             ComputeTag(authKey, encRoundKeys, nonce, associatedData, ptSlice, computedTag);
 
-            if (!CryptographicOperations.FixedTimeEquals(computedTag, expectedTag.Slice(0, 16)))
+            if (!CryptographicOperations.FixedTimeEquals(computedTag, expectedTagCopy))
             {
                 CryptographicOperations.ZeroMemory(plaintext.Slice(0, ciphertext.Length));
                 return false;
@@ -211,6 +213,7 @@ internal static unsafe class Aes256GcmSivKernel
             CryptographicOperations.ZeroMemory(authKey);
             CryptographicOperations.ZeroMemory(encKey);
             CryptographicOperations.ZeroMemory(encRoundKeys);
+            CryptographicOperations.ZeroMemory(expectedTagCopy);
             CryptographicOperations.ZeroMemory(computedTag);
         }
     }

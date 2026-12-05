@@ -7,7 +7,6 @@
     <LangVersion>preview</LangVersion>
     <IsPackable>false</IsPackable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <DefineConstants>$(DefineConstants);HAS_GLACIER_CODEC;HAS_GLACIER_CODEC_HASHING;HAS_GLACIER_CODEC_CRYPTO;HAS_GLACIER_CODEC_KDF;HAS_GLACIER_CODEC_PQ;HAS_GLACIER_CODEC_COMPRESSION</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -22,6 +21,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Envelope\Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Compression\Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,5 +1,5 @@
 // Glacier.Codec.Gpu - AMD Radeon 890M (RDNA 3.5, gfx1150) HIP Compute Kernel
-// Native ROCm 7.x accelerated parallel nonce discovery for Linux AMD APUs
+// Standalone Linux ROCm 7.x C++ reference/benchmark (not compiled or invoked by Glacier.Codec.Gpu).
 
 #include <hip/hip_runtime.h>
 #include <iostream>
@@ -219,7 +219,7 @@ int main() {
     // Live search test with 16-bit zeros
     uint32_t zero = 0;
     hipMemcpy(d_count, &zero, 4, hipMemcpyHostToDevice);
-    uint32_t live_mask = 0xFFFF0000;
+    uint32_t live_mask = 0x0000FFFF; // 16 leading zero bits (hash[0..1] == 0 in LE BLAKE3 output)
     blake3_nonce_search<<<blocks, threads>>>(d_tmpl, 0, live_mask, test_count, d_count, d_nonces, 16);
     hipDeviceSynchronize();
 

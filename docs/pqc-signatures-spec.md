@@ -1,7 +1,9 @@
 # Glacier.Codec v1.5.0 Post-Quantum Signatures & Signed GlacierEnvelope Specification
 
-**Status:** Draft v1.0 (Stage 1 Spec Debate)  
-**Target Assembly:** `Glacier.Codec` (`net10.0`, `v1.4.0 -> v1.5.0`, `TreatWarningsAsErrors=true`, `IsAotCompatible=true`, `IsTrimmable=true`, zero external NuGet dependencies)  
+**Status:** Implemented (`v1.6.0`)
+
+**Target Assembly:** `Glacier.Codec` (`net10.0`, `v1.5.0 -> v1.6.0`, `TreatWarningsAsErrors=true`, `IsAotCompatible=true`, `IsTrimmable=true`, zero external NuGet dependencies)
+
 **Primary Standards:** NIST FIPS 204 (ML-DSA), NIST FIPS 205 (SLH-DSA), NSA CNSA 2.0, BLAKE3, `GlacierEnvelope` v1 (`.gpqc` §7 trailer hook)
 
 ---
@@ -37,9 +39,8 @@ Common constants: $n = 256$, $q = 8380417 = 2^{23} - 2^{13} + 1$, $d = 13$, prim
 - **Domain Separation (`FIPS 204 §5.2–5.3`):**
   - Context `ctx` MUST have `ctx.Length <= 255` (`ArgumentException` otherwise).
   - Message representative $M' = \text{0x00} \parallel (\text{byte})\text{ctx.Length} \parallel \text{ctx} \parallel M$.
-- **Exact Modular & NTT Arithmetic (`MlDsaNtt`):**
-  - Montgomery/Barrett 64-bit reduction modulo $q = 8380417$ ($q^{-1} \bmod 2^{32} = 58728449$ for signed Montgomery reduction) with precomputed bit-reversed `zetas[256]` table ($\zeta = 1753$).
-  - `Power2Round(r, d)` (`d = 13`), `Decompose(r, 2*gamma2)` (exact corner case where $r_1 \cdot 2\gamma_2 + r_0 = q - 1 \implies r_1 = 0, r_0 = r_0 - 1$), `HighBits`, `LowBits`, `MakeHint`, `UseHint`.
+- **Exact Modular & NTT Arithmetic (`MlDsaEngine`):**
+  - Branchless 64-bit Barrett reduction modulo $q = 8380417$ (`floor(2^85 / q)`), branchless `CenterModQ`, `Power2Round(r, d)` (`d = 13`), `Decompose(r, 2*gamma2)` (exact corner case where $r_1 \cdot 2\gamma_2 + r_0 = q - 1 \implies r_1 = 0, r_0 = r_0 - 1$), `MakeHint`, `UseHint`, and precomputed bit-reversed `zetas[256]` table ($\zeta = 1753$).
 - **Sampling & XOFs (`KeccakSponge`):**
   - `ExpandA(rho)` uses `SHAKE128` (`rate = 168`, pad `0x1F`) per $(i, j)$ matrix polynomial (`RejNTTPoly`).
   - `ExpandS(rho')` uses `SHAKE256` (`rate = 136`, pad `0x1F`) (`RejBoundedPoly`, $\eta \in \{2, 4\}$).
@@ -117,11 +118,12 @@ public enum SignatureAlgorithm : byte
   - Component domain-separated contexts (always 32 bytes `<= 255`, supporting arbitrary caller `0..255`-byte `context` and binding component `Algorithm` IDs + names to prevent cross-pair confusion):
     - `comp1Ctx = BLAKE3("Glacier.HybridSig.v1.Primary" || (byte)Primary.Algorithm || LE32(pName.Length) || pName || (byte)Secondary.Algorithm || LE32(sName.Length) || sName || LE32(DomainLabel.Length) || DomainLabel || LE32(ctx.Length) || ctx)`
     - `comp2Ctx = BLAKE3("Glacier.HybridSig.v1.Secondary" || (byte)Primary.Algorithm || LE32(pName.Length) || pName || (byte)Secondary.Algorithm || LE32(sName.Length) || sName || LE32(DomainLabel.Length) || DomainLabel || LE32(ctx.Length) || ctx)`
+  - v1 context derivation omits composite `pk1 || pk2` to preserve `.gpqc` v1 secret-key and signature wire compatibility; component public-key binding relies on FIPS 204 (`tr = H(pk)`) and FIPS 205 (`PK.seed || PK.root`). Composite public-key context binding is reserved for a future v2 algorithm ID.
   - Fails closed if **either** `Primary.Verify` OR `Secondary.Verify` returns `false` (evaluates both components consistently).
 
-### 4.2 `GlacierEnvelope` `.gpqc v1` Signature Trailer (`EnvelopeFlags.HasSignatureTrailer = 0x0001`)
+### 4.2 `GlacierEnvelope` `.gpqc v1` Signature Trailer (`EnvelopeFlags.HasSignatureTrailer = 0x0001`, `SignatureCoversHeader = 0x0002`)
 
-Preserves 100% backward compatibility with `Flags = 0` unsigned envelopes while activating the `HasSignatureTrailer` trailer reserved in `Glacier.Codec/docs/envelope-spec.md` §7:
+Preserves 100% backward compatibility with `Flags = 0` unsigned envelopes and legacy v1.5.0 signed envelopes (`Flags = 0x0001`) while activating the `HasSignatureTrailer` trailer reserved in `Glacier.Codec/docs/envelope-spec.md` §7:
 
 1. **Trailer Wire Format (immediately after the final `ChunkFrame`):**
    ```text
@@ -135,31 +137,40 @@ Preserves 100% backward compatibility with `Flags = 0` unsigned envelopes while 
    - Note: `MlDsa87SlhDsaShake256s` (`34,419 B`) fits comfortably inside the `65,536 B` limit (`SlhDsaShake256f` `49,856 B` also fits!). `CustomHybrid` (`255`) is rejected on envelope wire headers (`ArgumentException`).
    - `GlacierEnvelope.GetMaxEncryptedLength(...)` adds `42 + SignatureFactory.Create(sigAlg).SignatureSizeInBytes` whenever `SigningCredentials != null` (plus explicit `GetMaxEncryptedLength(long plaintextLength, int headerByteLength, int chunkSize, SignatureAlgorithm? signatureAlgorithm = null)` overload) so `Span<byte>` callers size `destination` cleanly.
 2. **Signed Transcript & Context:**
-   - `ChunkTranscriptDigest`: Streaming `Blake3Hasher` initialized with `"Glacier.Envelope.v1.ChunkTranscript"u8 || HeaderMac[32]`, absorbing for each chunk `0..N-1`:
-     `LE64(chunkIndex) || ChunkFlags(1) || LE32(PlaintextLength) || Nonce(12 or 24) || Ciphertext[PlaintextLength] || Tag[48]`.
+   - **v1.6.0+ writers (`SignatureCoversHeader = 0x0002` set alongside `HasSignatureTrailer`):**
+     - `HeaderDigest[32] = BLAKE3("Glacier.Envelope.v2.HeaderDigest"u8 || FixedHeader[36] || AllRecipientSlotsBytes)` (same header bytes authenticated by `HeaderMac`, omitting only `CallerAadDigest`, so verification requires no DEK).
+     - `ChunkTranscriptDigest`: Streaming `Blake3Hasher` initialized with `"Glacier.Envelope.v2.ChunkTranscript"u8 || HeaderDigest[32] || HeaderMac[32]`, absorbing for each chunk `0..N-1`:
+       `LE64(chunkIndex) || ChunkFlags(1) || LE32(PlaintextLength) || Nonce(12 or 24) || Ciphertext[PlaintextLength] || Tag[48]`.
+   - **Legacy v1.5.0 files (without `SignatureCoversHeader`):**
+     - `ChunkTranscriptDigest`: Streaming `Blake3Hasher` initialized with `"Glacier.Envelope.v1.ChunkTranscript"u8 || HeaderMac[32]` and the same per-chunk records. For these legacy v1.5.0 envelopes, DEK-less `VerifySignature` does **not** authenticate raw header bytes (because `HeaderMac` verification requires the DEK during `Decrypt`); v1.6.0+ writers always set `SignatureCoversHeader`.
    - `SignatureTranscript[32] = BLAKE3("Glacier.Envelope.v1.SignatureTranscript"u8 || HeaderMac[32] || ChunkTranscriptDigest[32])`.
    - Signed with `ISignatureAlgorithm.Sign` using fixed context `"Glacier.Envelope.v1.Sig"u8` (23 bytes).
 3. **API Additions (`Glacier.Codec.Cryptography.Envelope`):**
    - `EnvelopeSigningCredentials : IDisposable`: Defensively copies signing `PublicKey` and `SecretKey` into `SecureMemory`, validates exact key sizes against `SignatureFactory.Create(algorithm)`, and rejects `CustomHybrid` (`255`).
    - `EnvelopeVerifierSet : IDisposable`: Holds one or more trusted `(SignatureAlgorithm, PublicKey)` pairs (defensively copied; validates exact `PublicKeySizeInBytes` and rejects `CustomHybrid`).
    - `EnvelopeHeaderInfo`: Exposes `bool HasSignatureTrailer` (plus `EnvelopeFlags Flags`), explicitly documented as **unauthenticated** metadata until `Decrypt` or `VerifySignature` verifies it.
-   - `EnvelopeEncryptionOptions.SigningCredentials` (default `null` -> `Flags = 0`; non-null -> sets `Flags |= HasSignatureTrailer` and appends `"GSIG"` trailer).
+   - `EnvelopeEncryptionOptions`:
+     - `SigningCredentials` (`EnvelopeSigningCredentials?`, default `null` -> `Flags = 0`; non-null -> sets `Flags |= HasSignatureTrailer | SignatureCoversHeader` and appends `"GSIG"` trailer)
+     - `AllowDropSignatureOnRotate` (`bool`, default `false`)
+     - `AllowResignUnauthenticatedSource` (`bool`, default `false` — blocks `RotateDataKey` / `RekeyStream` from signing unsigned or unverified source envelopes without explicit opt-in)
    - `EnvelopeDecryptionOptions`:
      - `ExpectedSigners` (`EnvelopeVerifierSet?`, default `null`)
      - `RequireSignature` (`bool`, default `false`)
      - `AllowUnverifiedSignatureTrailer` (`bool`, default `false`)
-   - `GlacierEnvelope.VerifySignature(...)` / `VerifySignatureAsync(...)`: Pre-decrypt cryptographic signature verification over header + chunks + `"GSIG"` trailer **without needing any DEK or recipient credential**. Returns `true` only when `HasSignatureTrailer` is set, matches an `ExpectedSigner`, `ISignatureAlgorithm.Verify` returns `true`, and EOF is exact; returns `false` on unsigned envelopes (`Flags == 0`) or signature/signer mismatch; throws `CryptographicException` on truncated/corrupted `"GSIG"` trailers, unknown `EnvelopeFlags`, or trailing bytes after `SignatureBytes[SigLen]`.
+     - `RequireSignatureBeforeRelease` (`bool`, default `false` — stages streaming plaintext through `VerifiedPlaintextSpool` [4 MiB unmanaged `SecureBuffer` cap + `Aes256GcmSiv` encrypted ephemeral temp spill] until `"GSIG"` verifies cleanly)
+     - `CreateStrictSigned(EnvelopeVerifierSet)` — factory setting `ExpectedSigners`, `RequireSignature = true`, and `RequireSignatureBeforeRelease = true`
+   - `GlacierEnvelope.VerifySignature(...)` / `VerifySignatureAsync(...)`: Pre-decrypt cryptographic signature verification over header (when `SignatureCoversHeader` is set, which all v1.6.0+ signed envelopes set) + chunks + `"GSIG"` trailer **without needing any DEK or recipient credential**. On legacy v1.5.0 signed envelopes lacking `SignatureCoversHeader`, DEK-less verification binds `HeaderMac` + chunks + trailer and raw header bytes are authenticated once `HeaderMac` is checked with the DEK during `Decrypt`. Returns `true` only when `HasSignatureTrailer` is set, matches an `ExpectedSigner`, `ISignatureAlgorithm.Verify` returns `true`, and EOF is exact; returns `false` on unsigned envelopes (`Flags == 0`) or signature/signer mismatch; throws `CryptographicException` on truncated/corrupted `"GSIG"` trailers, unknown `EnvelopeFlags`, `SignatureCoversHeader` without `HasSignatureTrailer`, or trailing bytes after `SignatureBytes[SigLen]`.
 4. **Fail-Closed Anti-Strip, Downgrade, & Rotation Invariants:**
    - `Flags == 0` with `ExpectedSigners != null` or `RequireSignature == true` -> throws `CryptographicException` (cannot strip signature!).
    - `Flags.HasFlag(HasSignatureTrailer)` with `ExpectedSigners == null` -> throws `CryptographicException` unless `AllowUnverifiedSignatureTrailer == true`!
-   - Unknown `EnvelopeFlags` bits (`(flags & ~EnvelopeFlags.HasSignatureTrailer) != 0`) -> rejected immediately (`CryptographicException`).
+   - Unknown `EnvelopeFlags` bits (`(flags & ~(HasSignatureTrailer | SignatureCoversHeader)) != 0`), or `SignatureCoversHeader` set without `HasSignatureTrailer`, -> rejected immediately (`CryptographicException`). Clearing `SignatureCoversHeader` in `FixedHeader` alters `FixedHeader` inside `HeaderMac` (and changes the transcript on v1.6.0+ signatures), defeating downgrade attacks.
    - Missing/truncated `"GSIG"` trailer when `Flags.HasFlag(HasSignatureTrailer)`, OR any trailing bytes after `SignatureBytes[SigLen]` -> throws `CryptographicException`.
-   - **Span `Decrypt` / `TryDecrypt`:** Verifies `HeaderMac`, all CMT-4 chunk tags, AND the `"GSIG"` trailer signature (plus exact EOF) **BEFORE** copying plaintext into `destination` (`Tag-and-Signature-Before-Release`).
+   - **Span `Decrypt` / `TryDecrypt`:** Verifies `HeaderMac`, all CMT-1 chunk tags, AND the `"GSIG"` trailer signature (plus exact EOF) **BEFORE** copying plaintext into `destination` (`Tag-and-Signature-Before-Release`).
    - **Stream `Decrypt` / `DecryptAsync`:**
-     - When `envelope.CanSeek` and (`ExpectedSigners != null || RequireSignature || (flags.HasFlag(HasSignatureTrailer) && !AllowUnverifiedSignatureTrailer)`), `Decrypt` / `DecryptAsync` automatically pre-verifies `"GSIG"` + EOF and rewinds `envelope.Position` **before** decrypting or writing chunk `0` to `destination`.
-     - For non-seekable streams (`!envelope.CanSeek`), single-chunk / `0 B` envelopes verify `"GSIG"` + EOF before flushing chunk `0`; multi-chunk streams CMT-4 authenticate each chunk as streamed and verify `"GSIG"` + EOF before flushing the final chunk (callers requiring chunk-0 sender auth on non-seekable pipes should buffer or invoke `VerifySignatureAsync` beforehand).
+     - When `envelope.CanSeek` and (`ExpectedSigners != null || RequireSignature || (flags.HasFlag(HasSignatureTrailer) && !AllowUnverifiedSignatureTrailer)`), `Decrypt` / `DecryptAsync` pre-verifies `"GSIG"` + EOF and rewinds `envelope.Position` before decrypting chunk `0`, **and also hashes and re-verifies the chunks read during the decrypting pass** so a malicious seekable stream returning different bytes on pass 2 is rejected at the trailer before the final chunk is written (callers must discard `destination` output if `CryptographicException` is thrown).
+     - For non-seekable streams (`!envelope.CanSeek`), single-chunk / `0 B` envelopes verify `"GSIG"` + EOF before flushing chunk `0`; multi-chunk streams CMT-1 authenticate each chunk as streamed and verify `"GSIG"` + EOF before flushing the final chunk (callers requiring chunk-0 sender auth on non-seekable pipes should buffer or invoke `VerifySignatureAsync` beforehand).
    - **`RewrapRecipients` / `RewrapRecipientsAsync`:** Rejects envelopes with `HasSignatureTrailer` (`NotSupportedException`), because modifying recipients changes `HeaderMac` and invalidates the sender's signature.
-   - **`RotateDataKey` / `RekeyStream`:** Supports optional `EnvelopeSigningCredentials?` on options; rejects silently dropping a signature on a signed envelope unless `AllowDropSignatureOnRotate = true` is explicitly set.
+   - **`RotateDataKey` / `RekeyStream`:** Supports optional `EnvelopeSigningCredentials?` on options; rejects silently dropping a signature on a signed envelope unless `AllowDropSignatureOnRotate = true` is explicitly set, and rejects signing an unsigned or unverified source envelope unless `AllowResignUnauthenticatedSource = true` is explicitly set (`RotateDataKeyAsyncCore` also honors `RequireSignatureBeforeRelease` via `VerifiedPlaintextSpool`).
 
 ---
 

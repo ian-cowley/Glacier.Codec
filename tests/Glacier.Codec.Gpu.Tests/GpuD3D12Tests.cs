@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Security.Cryptography;
 using Glacier.Codec.Gpu.Engines;
 using Glacier.Codec.Hashing.Blake3;
@@ -24,7 +25,12 @@ public class GpuD3D12Tests
         {
             return new GpuD3D12Engine();
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is DllNotFoundException or PlatformNotSupportedException)
+        {
+            // D3D12 runtime DLLs unavailable (e.g., stripped container)
+            return null;
+        }
+        catch (InvalidOperationException) when (!GpuD3D12Engine.EnumerateAdapters().Any(a => !a.IsSoftware))
         {
             // No hardware Direct3D 12 adapter available (e.g., headless CI runner)
             return null;
@@ -38,22 +44,9 @@ public class GpuD3D12Tests
         using var engine = TryCreateD3D12Engine();
         if (engine is null) return;
 
-        using var factory = Vortice.DXGI.DXGI.CreateDXGIFactory1<Vortice.DXGI.IDXGIFactory6>();
-        for (uint i = 0; factory.EnumAdapterByGpuPreference(i, Vortice.DXGI.GpuPreference.MinimumPower, out Vortice.DXGI.IDXGIAdapter1? a).Success; i++)
+        foreach (var adapter in GpuD3D12Engine.EnumerateAdapters())
         {
-            if (a is null) continue;
-            using (a)
-            {
-                var d = a.Description1;
-                _output.WriteLine($"[MinPower Adapter #{i}] '{d.Description}' (VendorId: 0x{d.VendorId:X4}, DedicatedVRAM: {d.DedicatedVideoMemory})");
-            }
-        }
-
-        for (uint i = 0; factory.EnumAdapters1(i, out Vortice.DXGI.IDXGIAdapter1 a).Success; i++)
-        {
-            var d = a.Description1;
-            _output.WriteLine($"[DXGI Adapter #{i}] '{d.Description}' (VendorId: 0x{d.VendorId:X4}, DedicatedVRAM: {d.DedicatedVideoMemory}, SharedRAM: {d.SharedSystemMemory})");
-            a.Dispose();
+            _output.WriteLine($"[DXGI Adapter #{adapter.Index}] '{adapter.Description}' (VendorId: 0x{adapter.VendorId:X4}, DedicatedVRAM: {adapter.DedicatedVideoMemory}, SharedRAM: {adapter.SharedSystemMemory}, IsSoftware: {adapter.IsSoftware})");
         }
 
         _output.WriteLine($"[Selected Engine] Adapter: {engine.AdapterName} | IsAmdRadeon: {engine.IsAmdRadeon}");

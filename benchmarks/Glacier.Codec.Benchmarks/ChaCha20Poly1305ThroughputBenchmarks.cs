@@ -8,7 +8,7 @@ using Glacier.Codec.Cryptography.ChaCha20Poly1305;
 [BenchmarkCategory("Cryptography", "ChaCha20")]
 public class ChaCha20Poly1305ThroughputBenchmarks : IDisposable
 {
-    [Params(1024, 65536, 1048576)]
+    [Params(64, 1024, 4096, 65536, 1048576)]
     public int PayloadSize { get; set; }
 
     private byte[] _key = null!;
@@ -41,21 +41,24 @@ public class ChaCha20Poly1305ThroughputBenchmarks : IDisposable
     }
 
     [Benchmark(Description = "ChaCha20-Poly1305 Steady-State Encrypt (RFC 8439)")]
-    public void ChaCha20Poly1305_Encrypt_SteadyState()
+    public byte ChaCha20Poly1305_Encrypt_SteadyState()
     {
         _cipher.Encrypt(_plaintext, _aad, _nonce, _ciphertext, _tag);
+        return (byte)(_ciphertext[0] ^ _tag[0]);
     }
 
     [Benchmark(Description = "ChaCha20-Poly1305 Steady-State Decrypt (RFC 8439)")]
-    public bool ChaCha20Poly1305_Decrypt_SteadyState()
+    public int ChaCha20Poly1305_Decrypt_SteadyState()
     {
-        return _cipher.Decrypt(_ciphertext, _aad, _nonce, _tag, _decrypted);
+        bool ok = _cipher.Decrypt(_ciphertext, _aad, _nonce, _tag, _decrypted);
+        return ok ? _decrypted[0] : -1;
     }
 
     [Benchmark(Description = "ChaCha20 Stream Cipher Raw Encryption (No MAC)")]
-    public void ChaCha20_Crypt_Raw()
+    public byte ChaCha20_Crypt_Raw()
     {
         ChaCha20Cipher.Crypt(_key, _nonce, 1, _plaintext, _ciphertext);
+        return _ciphertext[0];
     }
 
     [GlobalCleanup]

@@ -1,6 +1,5 @@
 namespace Glacier.Codec.Benchmarks;
 
-using System;
 using BenchmarkDotNet.Attributes;
 using Glacier.Codec.Cryptography.PostQuantum;
 
@@ -31,7 +30,6 @@ public class MlKemBenchmarks
         _ct1024 = new byte[MlKem1024.CiphertextBytes];
         _ss1024 = new byte[MlKem1024.SharedSecretBytes];
 
-        // Generate base keypairs and ciphertexts
         MlKemEngine.MlKem768.GenerateKeyPair(_pk768, _sk768);
         MlKemEngine.MlKem768.Encapsulate(_pk768, _ct768, _ss768);
 
@@ -40,38 +38,44 @@ public class MlKemBenchmarks
     }
 
     [Benchmark(Description = "ML-KEM-768 KeyGen (FIPS 203 Level 3)")]
-    public void MlKem768_KeyGen()
+    public byte MlKem768_KeyGen()
     {
         MlKemEngine.MlKem768.GenerateKeyPair(_pk768, _sk768);
+        return _pk768[0];
     }
 
     [Benchmark(Description = "ML-KEM-768 Encapsulate (FIPS 203 Level 3)")]
-    public void MlKem768_Encaps()
+    public byte MlKem768_Encaps()
     {
         MlKemEngine.MlKem768.Encapsulate(_pk768, _ct768, _ss768);
+        return _ss768[0];
     }
 
     [Benchmark(Description = "ML-KEM-768 Decapsulate (FIPS 203 Level 3)")]
-    public void MlKem768_Decaps()
+    public byte MlKem768_Decaps()
     {
         MlKemEngine.MlKem768.Decapsulate(_sk768, _ct768, _ss768);
+        return _ss768[0];
     }
 
     [Benchmark(Description = "ML-KEM-1024 KeyGen (FIPS 203 Level 5)")]
-    public void MlKem1024_KeyGen()
+    public byte MlKem1024_KeyGen()
     {
         MlKemEngine.MlKem1024.GenerateKeyPair(_pk1024, _sk1024);
+        return _pk1024[0];
     }
 
     [Benchmark(Description = "ML-KEM-1024 Encapsulate (FIPS 203 Level 5)")]
-    public void MlKem1024_Encaps()
+    public byte MlKem1024_Encaps()
     {
         MlKemEngine.MlKem1024.Encapsulate(_pk1024, _ct1024, _ss1024);
+        return _ss1024[0];
     }
 
     [Benchmark(Description = "ML-KEM-1024 Decapsulate (FIPS 203 Level 5)")]
-    public void MlKem1024_Decaps()
+    public byte MlKem1024_Decaps()
     {
         MlKemEngine.MlKem1024.Decapsulate(_sk1024, _ct1024, _ss1024);
+        return _ss1024[0];
     }
 }

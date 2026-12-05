@@ -2,6 +2,7 @@ namespace Glacier.Codec.Hashing.Blake3;
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using Glacier.Codec.Memory;
 
@@ -11,7 +12,7 @@ using Glacier.Codec.Memory;
 /// </summary>
 internal static unsafe class Blake3ParallelEngine
 {
-    private static readonly int s_workerCount = Math.Max(1, Environment.ProcessorCount);
+    private static readonly int s_workerCount = Math.Clamp(Environment.ProcessorCount, 1, 12);
     private static readonly Thread[] s_threads = new Thread[s_workerCount - 1];
     private static readonly WorkerSlot[] s_workers = CreateWorkerSlots(s_workerCount - 1);
     private static volatile bool s_shutdown;
@@ -22,6 +23,7 @@ internal static unsafe class Blake3ParallelEngine
         public int Claimed;
         public int Completed;
         public int* RemainingPtr;
+        public Exception? Error;
         public WorkerState State;
     }
 
@@ -84,6 +86,10 @@ internal static unsafe class Blake3ParallelEngine
                 ref var state = ref slot.State;
                 ExecuteBatches(state.Input, state.Key, state.Cvs, state.StartBatch, state.BatchCount, state.BatchSize, state.Flags);
             }
+            catch (Exception ex)
+            {
+                slot.Error = ex;
+            }
             finally
             {
                 if (remPtr != null)
@@ -98,9 +104,12 @@ internal static unsafe class Blake3ParallelEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int TryClaimWorkerSlots(int maxClaims, Span<int> claimedSlots)
     {
+        if (s_shutdown) return 0;
+
         int claimedCount = 0;
         for (int i = 0; i < s_workers.Length && claimedCount < maxClaims; i++)
         {
+            if (s_shutdown) break;
             if (Volatile.Read(ref s_workers[i].Claimed) == 0 &&
                 Interlocked.CompareExchange(ref s_workers[i].Claimed, 1, 0) == 0)
             {
@@ -111,27 +120,45 @@ internal static unsafe class Blake3ParallelEngine
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void WaitForClaimedWorkers(ref int remaining, ReadOnlySpan<int> claimedSlots)
+    private static void WaitForClaimedWorkers(ref int remaining, ReadOnlySpan<int> claimedSlots, bool throwOnErrorOrShutdown = true)
     {
         if (Volatile.Read(ref remaining) != 0)
         {
             var spin = new SpinWait();
-            while (Volatile.Read(ref remaining) != 0)
+            while (Volatile.Read(ref remaining) != 0 && !s_shutdown)
             {
                 spin.SpinOnce();
             }
         }
 
+        Exception? firstError = null;
         for (int i = 0; i < claimedSlots.Length; i++)
         {
             WorkerSlot slot = s_workers[claimedSlots[i]];
             if (Volatile.Read(ref slot.Completed) == 0)
             {
                 var spin = new SpinWait();
-                while (Volatile.Read(ref slot.Completed) == 0)
+                while (Volatile.Read(ref slot.Completed) == 0 && !s_shutdown)
                 {
                     spin.SpinOnce();
                 }
+            }
+
+            if (firstError is null && slot.Error is not null)
+            {
+                firstError = slot.Error;
+            }
+        }
+
+        if (throwOnErrorOrShutdown)
+        {
+            if (firstError is not null)
+            {
+                ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+            if (s_shutdown)
+            {
+                throw new OperationCanceledException("Blake3ParallelEngine worker pool is shutting down.");
             }
         }
     }
@@ -142,6 +169,7 @@ internal static unsafe class Blake3ParallelEngine
         for (int i = 0; i < claimedSlots.Length; i++)
         {
             WorkerSlot slot = s_workers[claimedSlots[i]];
+            slot.Error = null;
             slot.RemainingPtr = null;
             Volatile.Write(ref slot.Claimed, 0);
         }
@@ -166,7 +194,7 @@ internal static unsafe class Blake3ParallelEngine
             int fullBatches = fullChunks / batchSize;
             int chunksHandledByBatches = fullBatches * batchSize;
 
-            int desiredWorkers = Math.Min(s_workerCount, fullBatches);
+            int desiredWorkers = Math.Min(s_workerCount, Math.Min(fullBatches, input.Length / (2 * 1024 * 1024)));
             if (desiredWorkers <= 1)
             {
                 ExecuteBatches(pInput, key, pCvs, 0, fullBatches, batchSize, flags);
@@ -198,6 +226,7 @@ internal static unsafe class Blake3ParallelEngine
                         currentBatch += w0Count;
 
                         Volatile.Write(ref remaining, claimedCount);
+                        dispatched = true;
                         for (int w = 1; w < activeWorkers; w++)
                         {
                             int count = batchesPerWorker + (w < extraBatches ? 1 : 0);
@@ -209,13 +238,13 @@ internal static unsafe class Blake3ParallelEngine
                             slot.State.BatchCount = count;
                             slot.State.BatchSize = batchSize;
                             slot.State.Flags = flags;
+                            slot.Error = null;
                             slot.Completed = 0;
                             slot.RemainingPtr = &remaining;
                             currentBatch += count;
 
                             slot.StartEvent.Set();
                         }
-                        dispatched = true;
 
                         // Worker 0 executes on calling thread
                         ExecuteBatches(pInput, key, pCvs, 0, w0Count, batchSize, flags);
@@ -226,7 +255,7 @@ internal static unsafe class Blake3ParallelEngine
                     {
                         if (dispatched)
                         {
-                            WaitForClaimedWorkers(ref remaining, activeSlots);
+                            WaitForClaimedWorkers(ref remaining, activeSlots, throwOnErrorOrShutdown: false);
                         }
                         ReleaseWorkerSlots(activeSlots);
                     }
@@ -252,8 +281,8 @@ internal static unsafe class Blake3ParallelEngine
         for (int b = startBatch; b < end; b++)
         {
             int chunkStart = b * batchSize;
-            byte* chunkPtr = input + (chunkStart * Blake3Constants.ChunkSize);
-            byte* cvPtr = cvs + (chunkStart * 32);
+            byte* chunkPtr = input + ((long)chunkStart * Blake3Constants.ChunkSize);
+            byte* cvPtr = cvs + ((long)chunkStart * 32);
 
             if (batchSize == 16)
                 Blake3KernelAvx512.Hash16Chunks(chunkPtr, (ulong)chunkStart, key, flags, cvPtr);
@@ -278,9 +307,9 @@ internal static unsafe class Blake3ParallelEngine
                 if (blk == 15) bFlags |= (uint)Blake3Flags.ChunkEnd;
 
                 byte* blkPtr = chunkPtr + (blk * 64);
-                uint* outTarget = (blk == 15) ? (uint*)cvPtr : pCv;
-                Blake3KernelScalar.CompressBlock(pCv, blkPtr, chunkStart, 64, bFlags, outTarget);
+                Blake3KernelScalar.CompressBlock(pCv, blkPtr, chunkStart, 64, bFlags, pCv);
             }
+            Blake3Hasher.WriteCvBytes(pCv, cvPtr);
         }
     }
 
@@ -292,16 +321,16 @@ internal static unsafe class Blake3ParallelEngine
         {
             for (int c = handled; c < fullChunks; c++)
             {
-                byte* chunk = pInput + (c * Blake3Constants.ChunkSize);
+                byte* chunk = pInput + ((long)c * Blake3Constants.ChunkSize);
                 for (int i = 0; i < 8; i++) runningCv[i] = key[i];
                 for (int b = 0; b < 16; b++)
                 {
                     uint blockFlags = flags;
                     if (b == 0) blockFlags |= (uint)Blake3Flags.ChunkStart;
                     if (b == 15) blockFlags |= (uint)Blake3Flags.ChunkEnd;
-                    uint* outTarget = (b == 15) ? (uint*)(pCvs + (c * 32)) : pCv;
-                    Blake3KernelScalar.CompressBlock(pCv, chunk + (b * 64), (ulong)c, 64, blockFlags, outTarget);
+                    Blake3KernelScalar.CompressBlock(pCv, chunk + (b * 64), (ulong)c, 64, blockFlags, pCv);
                 }
+                Blake3Hasher.WriteCvBytes(pCv, pCvs + ((long)c * 32));
             }
 
             if (hasPartial)
@@ -312,7 +341,7 @@ internal static unsafe class Blake3ParallelEngine
                 int lastChunkLen = inputLength - lastChunkOffset;
                 byte* chunk = pInput + lastChunkOffset;
                 ulong counter = (ulong)lastChunkIdx;
-                uint* cvDst = (uint*)(pCvs + (lastChunkIdx * 32));
+                byte* cvDst = pCvs + ((long)lastChunkIdx * 32);
 
                 int numBlocks = Math.Max(1, (lastChunkLen + 63) / 64);
                 for (int i = 0; i < 8; i++) runningCv[i] = key[i];
@@ -336,10 +365,10 @@ internal static unsafe class Blake3ParallelEngine
                             Buffer.MemoryCopy(chunk + blockOffset, pBuf, 64, blockLen);
                         }
 
-                        uint* outTarget = (b == numBlocks - 1) ? cvDst : pCv;
-                        Blake3KernelScalar.CompressBlock(pCv, blockPtr, counter, (uint)blockLen, blockFlags, outTarget);
+                        Blake3KernelScalar.CompressBlock(pCv, blockPtr, counter, (uint)blockLen, blockFlags, pCv);
                     }
                 }
+                Blake3Hasher.WriteCvBytes(pCv, cvDst);
             }
         }
     }
@@ -352,7 +381,7 @@ internal static unsafe class Blake3ParallelEngine
     {
         if (count == 1)
         {
-            new Span<byte>(cvs, 32).CopyTo(destination);
+            new ReadOnlySpan<byte>(cvs, Math.Min(32, destination.Length)).CopyTo(destination);
             return;
         }
 
@@ -371,56 +400,62 @@ internal static unsafe class Blake3ParallelEngine
     {
         int currentCount = count;
         uint parentFlags = flags | (uint)Blake3Flags.Parent;
-
-        while (currentCount > 2)
+        Span<uint> tmpCv = stackalloc uint[8];
+        fixed (uint* pTmp = tmpCv)
         {
-            int parentBlocks = currentCount / 2;
-
-            if (Blake3KernelAvx512.IsSupported && parentBlocks >= 16)
+            while (currentCount > 2)
             {
-                int full16 = parentBlocks / 16;
-                for (int i = 0; i < full16; i++)
+                int parentBlocks = currentCount / 2;
+
+                if (Blake3KernelAvx512.IsSupported && parentBlocks >= 16)
                 {
-                    byte* inPtr = cvs + (i * 16 * 64);
-                    byte* outPtr = cvs + (i * 16 * 32);
-                    Blake3KernelAvx512.Compress16Parents(inPtr, key, parentFlags, outPtr);
+                    int full16 = parentBlocks / 16;
+                    for (int i = 0; i < full16; i++)
+                    {
+                        byte* inPtr = cvs + (i * 16 * 64);
+                        byte* outPtr = cvs + (i * 16 * 32);
+                        Blake3KernelAvx512.Compress16Parents(inPtr, key, parentFlags, outPtr);
+                    }
+
+                    int remainder = parentBlocks % 16;
+                    int remStart = full16 * 16;
+                    for (int i = 0; i < remainder; i++)
+                    {
+                        int p = remStart + i;
+                        Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, pTmp);
+                        Blake3Hasher.WriteCvBytes(pTmp, cvs + (p * 32));
+                    }
+                }
+                else if (Blake3KernelAvx2.IsSupported && parentBlocks >= 8)
+                {
+                    int full8 = parentBlocks / 8;
+                    for (int i = 0; i < full8; i++)
+                    {
+                        byte* inPtr = cvs + (i * 8 * 64);
+                        byte* outPtr = cvs + (i * 8 * 32);
+                        Blake3KernelAvx2.Compress8Parents(inPtr, key, parentFlags, outPtr);
+                    }
+
+                    int remainder = parentBlocks % 8;
+                    int remStart = full8 * 8;
+                    for (int i = 0; i < remainder; i++)
+                    {
+                        int p = remStart + i;
+                        Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, pTmp);
+                        Blake3Hasher.WriteCvBytes(pTmp, cvs + (p * 32));
+                    }
+                }
+                else
+                {
+                    for (int p = 0; p < parentBlocks; p++)
+                    {
+                        Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, pTmp);
+                        Blake3Hasher.WriteCvBytes(pTmp, cvs + (p * 32));
+                    }
                 }
 
-                int remainder = parentBlocks % 16;
-                int remStart = full16 * 16;
-                for (int i = 0; i < remainder; i++)
-                {
-                    int p = remStart + i;
-                    Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, (uint*)(cvs + (p * 32)));
-                }
+                currentCount = parentBlocks;
             }
-            else if (Blake3KernelAvx2.IsSupported && parentBlocks >= 8)
-            {
-                int full8 = parentBlocks / 8;
-                for (int i = 0; i < full8; i++)
-                {
-                    byte* inPtr = cvs + (i * 8 * 64);
-                    byte* outPtr = cvs + (i * 8 * 32);
-                    Blake3KernelAvx2.Compress8Parents(inPtr, key, parentFlags, outPtr);
-                }
-
-                int remainder = parentBlocks % 8;
-                int remStart = full8 * 8;
-                for (int i = 0; i < remainder; i++)
-                {
-                    int p = remStart + i;
-                    Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, (uint*)(cvs + (p * 32)));
-                }
-            }
-            else
-            {
-                for (int p = 0; p < parentBlocks; p++)
-                {
-                    Blake3KernelScalar.CompressBlock(key, cvs + (p * 64), 0, 64, parentFlags, (uint*)(cvs + (p * 32)));
-                }
-            }
-
-            currentCount = parentBlocks;
         }
 
         // Final 2 chaining values: Compress with Root flag
@@ -439,27 +474,17 @@ internal static unsafe class Blake3ParallelEngine
             int stackDepth = 0;
             for (int c = 0; c < count - 1; c++)
             {
-                Buffer.MemoryCopy(cvs + (c * 32), pCur, 32, 32);
-                ulong totalChunks = (ulong)(c + 1);
-                while ((totalChunks & 1) == 0 && stackDepth > 0)
-                {
-                    stackDepth--;
-                    Buffer.MemoryCopy(pStack + (stackDepth * 8), pParent, 32, 32);
-                    Buffer.MemoryCopy(pCur, pParent + 32, 32, 32);
-                    Blake3KernelScalar.CompressBlock(key, pParent, 0, 64, flags | (uint)Blake3Flags.Parent, pCur);
-                    totalChunks >>= 1;
-                }
-                Buffer.MemoryCopy(pCur, pStack + (stackDepth * 8), 32, 32);
-                stackDepth++;
+                Blake3Hasher.ReadCvWords(cvs + ((long)c * 32), pCur);
+                Blake3Hasher.PushCvAndMerge(pStack, ref stackDepth, key, flags, pCur, pParent, (ulong)(c + 1));
             }
 
-            Buffer.MemoryCopy(cvs + ((count - 1) * 32), pCur, 32, 32);
+            Blake3Hasher.ReadCvWords(cvs + ((long)(count - 1) * 32), pCur);
             for (int i = stackDepth - 1; i >= 0; i--)
             {
                 bool isRoot = (i == 0);
                 uint pFlags = flags | (uint)Blake3Flags.Parent | (isRoot ? (uint)Blake3Flags.Root : 0);
-                Buffer.MemoryCopy(pStack + (i * 8), pParent, 32, 32);
-                Buffer.MemoryCopy(pCur, pParent + 32, 32, 32);
+                Blake3Hasher.WriteCvBytes(pStack + (i * 8), pParent);
+                Blake3Hasher.WriteCvBytes(pCur, pParent + 32);
 
                 if (isRoot)
                 {

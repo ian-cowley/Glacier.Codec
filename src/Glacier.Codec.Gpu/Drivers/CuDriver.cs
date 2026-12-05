@@ -69,16 +69,36 @@ public static unsafe partial class CuDriver
 
     public static int ModuleLoadData(out IntPtr module, void* image) => CanonicalCuDriver.ModuleLoadData(out module, image);
 
-    public static int ModuleLoadData(out IntPtr module, byte[] image) => CanonicalCuDriver.ModuleLoadData(out module, image);
+    public static int ModuleLoadData(out IntPtr module, byte[] image)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        return ModuleLoadData(out module, image.AsSpan());
+    }
 
-    public static int ModuleLoadData(out IntPtr module, ReadOnlySpan<byte> image) => CanonicalCuDriver.ModuleLoadData(out module, image);
+    public static int ModuleLoadData(out IntPtr module, ReadOnlySpan<byte> image)
+    {
+        if (image.IsEmpty)
+        {
+            throw new ArgumentException("PTX image must not be empty.", nameof(image));
+        }
 
-    public static int ModuleLoadData(out IntPtr module, string ptxSource) => CanonicalCuDriver.ModuleLoadData(out module, ptxSource);
+        return CanonicalCuDriver.ModuleLoadData(out module, image);
+    }
+
+    public static int ModuleLoadData(out IntPtr module, string ptxSource)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(ptxSource);
+        return CanonicalCuDriver.ModuleLoadData(out module, ptxSource);
+    }
 
     public static int ModuleLoadDataEx(out IntPtr module, void* image, uint numOptions = 0, IntPtr options = default, IntPtr optionValues = default)
         => CanonicalCuDriver.ModuleLoadDataEx(out module, image, numOptions, options, optionValues);
 
-    public static int ModuleLoadDataEx(out IntPtr module, string ptxSource) => CanonicalCuDriver.ModuleLoadDataEx(out module, ptxSource);
+    public static int ModuleLoadDataEx(out IntPtr module, string ptxSource)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(ptxSource);
+        return CanonicalCuDriver.ModuleLoadDataEx(out module, ptxSource);
+    }
 
     public static int ModuleUnload(IntPtr hmod) => CanonicalCuDriver.ModuleUnload(hmod);
 
@@ -288,17 +308,17 @@ public static unsafe partial class CuDriver
     private static delegate* unmanaged<IntPtr, int> s_cuGraphExecDestroy;
     private static delegate* unmanaged<IntPtr, int> s_cuGraphDestroy;
 
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, int> s_cuCtxSetCurrent;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr*, int> s_cuCtxGetCurrent;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr*, IntPtr, uint, int> s_cuMemHostGetDevicePointer;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, nuint, IntPtr, int> s_cuMemcpyDtoDAsync;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, byte, nuint, IntPtr, int> s_cuMemsetD8Async;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, uint, uint, uint, uint, uint, uint, uint, IntPtr, void**, void**, int> s_cuLaunchKernel;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, int> s_cuStreamQuery;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, int> s_cuEventRecord;
-    private static delegate* unmanaged[SuppressGCTransition]<float*, IntPtr, IntPtr, int> s_cuEventElapsedTime;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, uint, int> s_cuStreamWaitEvent;
-    private static delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, int> s_cuGraphLaunch;
+    private static delegate* unmanaged<IntPtr, int> s_cuCtxSetCurrent;
+    private static delegate* unmanaged<IntPtr*, int> s_cuCtxGetCurrent;
+    private static delegate* unmanaged<IntPtr*, IntPtr, uint, int> s_cuMemHostGetDevicePointer;
+    private static delegate* unmanaged<IntPtr, IntPtr, nuint, IntPtr, int> s_cuMemcpyDtoDAsync;
+    private static delegate* unmanaged<IntPtr, byte, nuint, IntPtr, int> s_cuMemsetD8Async;
+    private static delegate* unmanaged<IntPtr, uint, uint, uint, uint, uint, uint, uint, IntPtr, void**, void**, int> s_cuLaunchKernel;
+    private static delegate* unmanaged<IntPtr, int> s_cuStreamQuery;
+    private static delegate* unmanaged<IntPtr, IntPtr, int> s_cuEventRecord;
+    private static delegate* unmanaged<float*, IntPtr, IntPtr, int> s_cuEventElapsedTime;
+    private static delegate* unmanaged<IntPtr, IntPtr, uint, int> s_cuStreamWaitEvent;
+    private static delegate* unmanaged<IntPtr, IntPtr, int> s_cuGraphLaunch;
 
     private static readonly Lazy<bool> s_isAvailable = new(() =>
     {
@@ -331,9 +351,20 @@ public static unsafe partial class CuDriver
         }
         else if (OperatingSystem.IsLinux())
         {
-            if (!NativeLibrary.TryLoad("libcuda.so.1", typeof(CuDriver).Assembly, null, out s_driverHandle))
+            ReadOnlySpan<string> candidates =
+            [
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                "/usr/lib64/libcuda.so.1",
+                "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+                "/usr/local/cuda/lib64/libcuda.so.1",
+                "libcuda.so.1"
+            ];
+            foreach (string path in candidates)
             {
-                NativeLibrary.TryLoad("libcuda.so", typeof(CuDriver).Assembly, null, out s_driverHandle);
+                if (NativeLibrary.TryLoad(path, typeof(CuDriver).Assembly, null, out s_driverHandle))
+                {
+                    break;
+                }
             }
         }
 
@@ -382,17 +413,17 @@ public static unsafe partial class CuDriver
         s_cuGraphExecDestroy = (delegate* unmanaged<IntPtr, int>)GetExport("cuGraphExecDestroy");
         s_cuGraphDestroy = (delegate* unmanaged<IntPtr, int>)GetExport("cuGraphDestroy");
 
-        s_cuCtxSetCurrent = (delegate* unmanaged[SuppressGCTransition]<IntPtr, int>)GetExport("cuCtxSetCurrent");
-        s_cuCtxGetCurrent = (delegate* unmanaged[SuppressGCTransition]<IntPtr*, int>)GetExport("cuCtxGetCurrent");
-        s_cuMemHostGetDevicePointer = (delegate* unmanaged[SuppressGCTransition]<IntPtr*, IntPtr, uint, int>)GetExport("cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer");
-        s_cuMemcpyDtoDAsync = (delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, nuint, IntPtr, int>)GetExport("cuMemcpyDtoDAsync_v2", "cuMemcpyDtoDAsync");
-        s_cuMemsetD8Async = (delegate* unmanaged[SuppressGCTransition]<IntPtr, byte, nuint, IntPtr, int>)GetExport("cuMemsetD8Async");
-        s_cuLaunchKernel = (delegate* unmanaged[SuppressGCTransition]<IntPtr, uint, uint, uint, uint, uint, uint, uint, IntPtr, void**, void**, int>)GetExport("cuLaunchKernel");
-        s_cuStreamQuery = (delegate* unmanaged[SuppressGCTransition]<IntPtr, int>)GetExport("cuStreamQuery");
-        s_cuEventRecord = (delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, int>)GetExport("cuEventRecord");
-        s_cuEventElapsedTime = (delegate* unmanaged[SuppressGCTransition]<float*, IntPtr, IntPtr, int>)GetExport("cuEventElapsedTime");
-        s_cuStreamWaitEvent = (delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, uint, int>)GetExport("cuStreamWaitEvent");
-        s_cuGraphLaunch = (delegate* unmanaged[SuppressGCTransition]<IntPtr, IntPtr, int>)GetExport("cuGraphLaunch");
+        s_cuCtxSetCurrent = (delegate* unmanaged<IntPtr, int>)GetExport("cuCtxSetCurrent");
+        s_cuCtxGetCurrent = (delegate* unmanaged<IntPtr*, int>)GetExport("cuCtxGetCurrent");
+        s_cuMemHostGetDevicePointer = (delegate* unmanaged<IntPtr*, IntPtr, uint, int>)GetExport("cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer");
+        s_cuMemcpyDtoDAsync = (delegate* unmanaged<IntPtr, IntPtr, nuint, IntPtr, int>)GetExport("cuMemcpyDtoDAsync_v2", "cuMemcpyDtoDAsync");
+        s_cuMemsetD8Async = (delegate* unmanaged<IntPtr, byte, nuint, IntPtr, int>)GetExport("cuMemsetD8Async");
+        s_cuLaunchKernel = (delegate* unmanaged<IntPtr, uint, uint, uint, uint, uint, uint, uint, IntPtr, void**, void**, int>)GetExport("cuLaunchKernel");
+        s_cuStreamQuery = (delegate* unmanaged<IntPtr, int>)GetExport("cuStreamQuery");
+        s_cuEventRecord = (delegate* unmanaged<IntPtr, IntPtr, int>)GetExport("cuEventRecord");
+        s_cuEventElapsedTime = (delegate* unmanaged<float*, IntPtr, IntPtr, int>)GetExport("cuEventElapsedTime");
+        s_cuStreamWaitEvent = (delegate* unmanaged<IntPtr, IntPtr, uint, int>)GetExport("cuStreamWaitEvent");
+        s_cuGraphLaunch = (delegate* unmanaged<IntPtr, IntPtr, int>)GetExport("cuGraphLaunch");
     }
 
     private static IntPtr GetExport(string primaryName, string? fallbackName = null)
@@ -553,13 +584,46 @@ public static unsafe partial class CuDriver
 
     public static int ModuleLoadData(out IntPtr module, ReadOnlySpan<byte> image)
     {
+        if (image.IsEmpty)
+        {
+            throw new ArgumentException("PTX image must not be empty.", nameof(image));
+        }
+
         EnsureExport(s_cuModuleLoadData, "cuModuleLoadData");
         IntPtr mod = IntPtr.Zero;
-        fixed (byte* pImage = image)
+
+        if (image[image.Length - 1] == 0)
         {
-            int res = s_cuModuleLoadData(&mod, pImage);
-            module = mod;
-            return res;
+            fixed (byte* pImage = image)
+            {
+                int res = s_cuModuleLoadData(&mod, pImage);
+                module = mod;
+                return res;
+            }
+        }
+
+        int len = image.Length;
+        byte[]? rented = null;
+        Span<byte> nullTerminated = len < 4096
+            ? stackalloc byte[len + 1]
+            : (rented = ArrayPool<byte>.Shared.Rent(len + 1));
+        try
+        {
+            image.CopyTo(nullTerminated);
+            nullTerminated[len] = 0;
+            fixed (byte* pImage = nullTerminated)
+            {
+                int res = s_cuModuleLoadData(&mod, pImage);
+                module = mod;
+                return res;
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 

@@ -3,6 +3,7 @@ namespace Glacier.Codec.Compression.Zstd;
 using System;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 /// <summary>
 /// Sequence execution engine maintaining the 3-entry rolling repeat offset history (R1, R2, R3)
@@ -113,17 +114,18 @@ public struct SequenceExecutor
 
     /// <summary>
     /// Executes a single sequence triplet (literalLength, matchLength, offset) into destination.
-    /// Handles self-overlapping run-length encoding.
+    /// Handles self-overlapping run-length encoding and SIMD wild-copy for non-overlapping offsets.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Execute(
+    public unsafe void Execute(
         ReadOnlySpan<byte> literals,
         ref int litIdx,
         int literalLength,
         int matchLength,
         int offset,
         Span<byte> destination,
-        ref int dstIdx)
+        ref int dstIdx,
+        ulong windowSize = ulong.MaxValue)
     {
         // 1. Copy literals
         if (literalLength > 0)
@@ -145,6 +147,10 @@ public struct SequenceExecutor
         // 2. Copy match
         if (matchLength > 0)
         {
+            if ((ulong)offset > windowSize)
+            {
+                throw new InvalidDataException($"Match offset ({offset}) exceeds Zstd frame Window_Size ({windowSize}).");
+            }
             int matchSrc = dstIdx - offset;
             if (matchSrc < 0)
             {
@@ -157,18 +163,80 @@ public struct SequenceExecutor
 
             if (offset == 1)
             {
-                // Single-byte RLE run
                 byte b = destination[matchSrc];
                 destination.Slice(dstIdx, matchLength).Fill(b);
                 dstIdx += matchLength;
             }
+            else if (offset == 2)
+            {
+                fixed (byte* pDest = destination)
+                {
+                    byte* op = pDest + dstIdx;
+                    byte* matchEnd = op + matchLength;
+                    ushort pat = Unsafe.ReadUnaligned<ushort>(pDest + matchSrc);
+                    while (op + 2 <= matchEnd)
+                    {
+                        Unsafe.WriteUnaligned(op, pat);
+                        op += 2;
+                    }
+                    if (op < matchEnd) *op = (byte)pat;
+                }
+                dstIdx += matchLength;
+            }
+            else if (offset < 8)
+            {
+                fixed (byte* pDest = destination)
+                {
+                    byte* op = pDest + dstIdx;
+                    byte* mSrc = pDest + matchSrc;
+                    for (int m = 0; m < matchLength; m++)
+                    {
+                        op[m] = mSrc[m];
+                    }
+                }
+                dstIdx += matchLength;
+            }
             else
             {
-                // Overlapping or non-overlapping match copy
-                for (int m = 0; m < matchLength; m++)
+                fixed (byte* pDest = destination)
                 {
-                    destination[dstIdx++] = destination[matchSrc + m];
+                    byte* op = pDest + dstIdx;
+                    byte* mSrc = pDest + matchSrc;
+                    byte* matchEnd = op + matchLength;
+
+                    if (offset >= 32 && Vector256.IsHardwareAccelerated)
+                    {
+                        while (op + 32 <= matchEnd)
+                        {
+                            Vector256.Store(Vector256.Load(mSrc), op);
+                            mSrc += 32;
+                            op += 32;
+                        }
+                    }
+
+                    if (offset >= 16 && Vector128.IsHardwareAccelerated)
+                    {
+                        while (op + 16 <= matchEnd)
+                        {
+                            Vector128.Store(Vector128.Load(mSrc), op);
+                            mSrc += 16;
+                            op += 16;
+                        }
+                    }
+
+                    while (op + 8 <= matchEnd)
+                    {
+                        Unsafe.WriteUnaligned(op, Unsafe.ReadUnaligned<ulong>(mSrc));
+                        mSrc += 8;
+                        op += 8;
+                    }
+
+                    while (op < matchEnd)
+                    {
+                        *op++ = *mSrc++;
+                    }
                 }
+                dstIdx += matchLength;
             }
         }
     }

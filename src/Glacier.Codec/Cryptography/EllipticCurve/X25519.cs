@@ -32,6 +32,13 @@ public static class X25519
             throw new ArgumentException($"Result buffer must be at least {KeySize} bytes.", nameof(result));
 
         Span<byte> k = stackalloc byte[KeySize];
+        FieldElement25519 x1 = default, x2 = default, z2 = default, x3 = default, z3 = default;
+        FieldElement25519 a = default, aa = default, b = default, bb = default, e = default;
+        FieldElement25519 c = default, d = default, da = default, cb = default;
+        FieldElement25519 daPlusCb = default, daMinusCb = default, eA24 = default;
+        FieldElement25519 z2Inv = default, xOut = default;
+        ulong swap = 0;
+        ulong kBit = 0;
         try
         {
             scalar.CopyTo(k);
@@ -39,51 +46,71 @@ public static class X25519
             k[31] &= 127;
             k[31] |= 64;
 
-            FieldElement25519 x1 = FieldElement25519.FromBytes(uCoordinate);
-            FieldElement25519 x2 = FieldElement25519.One;
-            FieldElement25519 z2 = FieldElement25519.Zero;
-            FieldElement25519 x3 = x1;
-            FieldElement25519 z3 = FieldElement25519.One;
-            ulong swap = 0;
+            x1 = FieldElement25519.FromBytes(uCoordinate);
+            x2 = FieldElement25519.One;
+            z2 = FieldElement25519.Zero;
+            x3 = x1;
+            z3 = FieldElement25519.One;
 
             for (int t = 254; t >= 0; t--)
             {
-                ulong kBit = (ulong)((k[t >> 3] >> (t & 7)) & 1);
+                kBit = (ulong)((k[t >> 3] >> (t & 7)) & 1);
                 swap ^= kBit;
                 FieldElement25519.CSwap(swap, ref x2, ref x3);
                 FieldElement25519.CSwap(swap, ref z2, ref z3);
                 swap = kBit;
 
-                FieldElement25519 a = FieldElement25519.Add(in x2, in z2);
-                FieldElement25519 aa = FieldElement25519.Square(in a);
-                FieldElement25519 b = FieldElement25519.Sub(in x2, in z2);
-                FieldElement25519 bb = FieldElement25519.Square(in b);
-                FieldElement25519 e = FieldElement25519.Sub(in aa, in bb);
-                FieldElement25519 c = FieldElement25519.Add(in x3, in z3);
-                FieldElement25519 d = FieldElement25519.Sub(in x3, in z3);
-                FieldElement25519 da = FieldElement25519.Mul(in d, in a);
-                FieldElement25519 cb = FieldElement25519.Mul(in c, in b);
+                a = FieldElement25519.Add(in x2, in z2);
+                aa = FieldElement25519.Square(in a);
+                b = FieldElement25519.Sub(in x2, in z2);
+                bb = FieldElement25519.Square(in b);
+                e = FieldElement25519.Sub(in aa, in bb);
+                c = FieldElement25519.Add(in x3, in z3);
+                d = FieldElement25519.Sub(in x3, in z3);
+                da = FieldElement25519.Mul(in d, in a);
+                cb = FieldElement25519.Mul(in c, in b);
 
-                FieldElement25519 daPlusCb = FieldElement25519.Add(in da, in cb);
-                FieldElement25519 daMinusCb = FieldElement25519.Sub(in da, in cb);
+                daPlusCb = FieldElement25519.Add(in da, in cb);
+                daMinusCb = FieldElement25519.Sub(in da, in cb);
                 x3 = FieldElement25519.Square(in daPlusCb);
                 z3 = FieldElement25519.Mul(in x1, FieldElement25519.Square(in daMinusCb));
                 x2 = FieldElement25519.Mul(in aa, in bb);
 
-                FieldElement25519 eA24 = FieldElement25519.Mul121665(in e);
+                eA24 = FieldElement25519.Mul121665(in e);
                 z2 = FieldElement25519.Mul(in e, FieldElement25519.Add(in aa, in eA24));
             }
 
             FieldElement25519.CSwap(swap, ref x2, ref x3);
             FieldElement25519.CSwap(swap, ref z2, ref z3);
 
-            FieldElement25519 z2Inv = FieldElement25519.Invert(in z2);
-            FieldElement25519 xOut = FieldElement25519.Mul(in x2, in z2Inv);
+            z2Inv = FieldElement25519.Invert(in z2);
+            xOut = FieldElement25519.Mul(in x2, in z2Inv);
             xOut.ToBytes(result);
         }
         finally
         {
+            swap = 0;
+            kBit = 0;
             CryptographicOperations.ZeroMemory(k);
+            FieldElement25519.Wipe(ref x1);
+            FieldElement25519.Wipe(ref x2);
+            FieldElement25519.Wipe(ref z2);
+            FieldElement25519.Wipe(ref x3);
+            FieldElement25519.Wipe(ref z3);
+            FieldElement25519.Wipe(ref a);
+            FieldElement25519.Wipe(ref aa);
+            FieldElement25519.Wipe(ref b);
+            FieldElement25519.Wipe(ref bb);
+            FieldElement25519.Wipe(ref e);
+            FieldElement25519.Wipe(ref c);
+            FieldElement25519.Wipe(ref d);
+            FieldElement25519.Wipe(ref da);
+            FieldElement25519.Wipe(ref cb);
+            FieldElement25519.Wipe(ref daPlusCb);
+            FieldElement25519.Wipe(ref daMinusCb);
+            FieldElement25519.Wipe(ref eA24);
+            FieldElement25519.Wipe(ref z2Inv);
+            FieldElement25519.Wipe(ref xOut);
         }
     }
 

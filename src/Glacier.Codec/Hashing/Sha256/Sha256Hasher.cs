@@ -4,6 +4,7 @@ using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Threading;
 using Glacier.Codec.Hashing;
 
 /// <summary>
@@ -23,7 +24,7 @@ public sealed unsafe class Sha256Hasher : IStreamingHasher
 #pragma warning restore CS0169
     private int _bufferLength;
     private ulong _totalBytes;
-    private bool _disposed;
+    private int _disposed;
 
     public int HashSizeInBytes => Sha256.HashSizeInBytes;
 
@@ -112,32 +113,39 @@ public sealed unsafe class Sha256Hasher : IStreamingHasher
         // Stack clone of running state
         Sha256State clonedState = _state;
         Span<byte> padBuffer = stackalloc byte[128];
-        fixed (byte* p = _buffer.Data)
+        try
         {
-            new ReadOnlySpan<byte>(p, _bufferLength).CopyTo(padBuffer);
+            fixed (byte* p = _buffer.Data)
+            {
+                new ReadOnlySpan<byte>(p, _bufferLength).CopyTo(padBuffer);
+            }
+
+            int padLen = _bufferLength;
+            padBuffer[padLen++] = 0x80;
+
+            int totalBlocks;
+            if (padLen <= 56)
+            {
+                padBuffer.Slice(padLen, 56 - padLen).Clear();
+                BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(56, 8), _totalBytes * 8UL);
+                totalBlocks = 1;
+            }
+            else
+            {
+                padBuffer.Slice(padLen, 64 - padLen).Clear();
+                padBuffer.Slice(64, 56).Clear();
+                BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(120, 8), _totalBytes * 8UL);
+                totalBlocks = 2;
+            }
+
+            Sha256Kernel.CompressBlocks(ref clonedState, padBuffer.Slice(0, totalBlocks * 64));
+            clonedState.WriteDigest(destination.Slice(0, HashSizeInBytes));
         }
-
-        int padLen = _bufferLength;
-        padBuffer[padLen++] = 0x80;
-
-        int totalBlocks;
-        if (padLen <= 56)
+        finally
         {
-            padBuffer.Slice(padLen, 56 - padLen).Clear();
-            BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(56, 8), _totalBytes * 8UL);
-            totalBlocks = 1;
+            clonedState.Zeroize();
+            CryptographicOperations.ZeroMemory(padBuffer);
         }
-        else
-        {
-            padBuffer.Slice(padLen, 64 - padLen).Clear();
-            padBuffer.Slice(64, 56).Clear();
-            BinaryPrimitives.WriteUInt64BigEndian(padBuffer.Slice(120, 8), _totalBytes * 8UL);
-            totalBlocks = 2;
-        }
-
-        Sha256Kernel.CompressBlocks(ref clonedState, padBuffer.Slice(0, totalBlocks * 64));
-        clonedState.WriteDigest(destination.Slice(0, HashSizeInBytes));
-        CryptographicOperations.ZeroMemory(padBuffer);
     }
 
     /// <summary>
@@ -160,7 +168,7 @@ public sealed unsafe class Sha256Hasher : IStreamingHasher
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             fixed (byte* p = _buffer.Data)
             {
@@ -169,7 +177,6 @@ public sealed unsafe class Sha256Hasher : IStreamingHasher
             _state.Zeroize();
             _bufferLength = 0;
             _totalBytes = 0;
-            _disposed = true;
             GC.SuppressFinalize(this);
         }
     }
@@ -177,9 +184,6 @@ public sealed unsafe class Sha256Hasher : IStreamingHasher
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(Sha256Hasher));
-        }
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
     }
 }
