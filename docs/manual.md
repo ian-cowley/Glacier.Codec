@@ -1,6 +1,6 @@
 # Glacier.Codec User Manual
 
-This manual documents the public APIs in `Glacier.Codec` and `Glacier.Codec.Gpu` as implemented in `src/`.
+This manual documents the public APIs in `Glacier.Codec` (`v1.6.0`) and `Glacier.Codec.Gpu` as implemented in `src/`.
 
 ## 1. Hardware Capability Probing & Dispatch
 
