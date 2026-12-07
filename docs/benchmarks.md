@@ -1,6 +1,6 @@
 # Glacier.Codec Benchmarks
 
-All measurements below were collected after Wave G optimizations and final post-fix verification across four physical non-production machines in `Release` configuration using `DirectBenchmarkRunner --direct --strict` and `Glacier.Codec.Gpu.Cli bench`.
+All measurements below were collected in `v1.6.0` after Wave G optimizations and final post-fix verification across four physical non-production machines in `Release` configuration using `DirectBenchmarkRunner --direct --strict` and `Glacier.Codec.Gpu.Cli bench`.
 
 ## Methodology & Units
 
@@ -97,9 +97,9 @@ dotnet run --project src/Glacier.Codec.Gpu.Cli/Glacier.Codec.Gpu.Cli.csproj -c R
 | SLH-DSA-SHAKE-256f Sign | FIPS 205 L5f | 32.99 ms (30.3 op/s) | 51.31 ms (19.5 op/s) | 44.61 ms (22.4 op/s) | 35.47 ms (28.2 op/s) | 0 B |
 | SLH-DSA-SHAKE-256s Sign | FIPS 205 L5s | 316.94 ms (3.2 op/s) | 718.70 ms (1.4 op/s) | 543.45 ms (1.8 op/s) | 351.78 ms (2.8 op/s) | 0 B |
 | SLH-DSA-SHAKE-256s Verify | FIPS 205 L5s | 1.27 ms (789.6 op/s) | 1.70 ms (588.2 op/s) | 1.43 ms (700.1 op/s) | 1.28 ms (778.6 op/s) | 0 B |
-| `MlDsa87SlhDsaShake256s` KeyGen | Hybrid L5 | 22.05 ms (45.3 op/s) | 34.78 ms (28.7 op/s) | 30.32 ms (33.0 op/s) | 23.74 ms (42.1 op/s) | 0 B |
-| `MlDsa87SlhDsaShake256s` Sign | Hybrid L5 | 330.06 ms (3.0 op/s) | 562.47 ms (1.8 op/s) | 472.62 ms (2.1 op/s) | 346.94 ms (2.9 op/s) | 0 B |
-| `MlDsa87SlhDsaShake256s` Verify | Hybrid L5 | 1.42 ms (706.6 op/s) | 1.80 ms (555.1 op/s) | 1.57 ms (636.5 op/s) | 1.35 ms (740.9 op/s) | 0 B |
+| `MlDsa87SlhDsaShake256s` (`HybridSignature`) KeyGen | Hybrid L5 | 22.05 ms (45.3 op/s) | 34.78 ms (28.7 op/s) | 30.32 ms (33.0 op/s) | 23.74 ms (42.1 op/s) | 0 B |
+| `MlDsa87SlhDsaShake256s` (`HybridSignature`) Sign | Hybrid L5 | 330.06 ms (3.0 op/s) | 562.47 ms (1.8 op/s) | 472.62 ms (2.1 op/s) | 346.94 ms (2.9 op/s) | 0 B |
+| `MlDsa87SlhDsaShake256s` (`HybridSignature`) Verify | Hybrid L5 | 1.42 ms (706.6 op/s) | 1.80 ms (555.1 op/s) | 1.57 ms (636.5 op/s) | 1.35 ms (740.9 op/s) | 0 B |
 | `GlacierEnvelope` Span Encrypt (`ML-KEM-768`) | 1 MB | 1.72 GB/s | 1.20 GB/s | 1.40 GB/s | 1.74 GB/s | 6,008 B* |
 | `GlacierEnvelope` Span Decrypt (`ML-KEM-768`) | 1 MB | 1.53 GB/s | 1.12 GB/s | 1.31 GB/s | 1.67 GB/s | 7,657 B* |
 | `GlacierEnvelope` Span Enc+Sign (`ML-DSA-65`) | 1 MB | 234.75 MB/s | 81.71 MB/s | 95.24 MB/s | 236.30 MB/s | 11,664 B* |

@@ -8,7 +8,7 @@
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-success)](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-66fcf1.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Codec` is a pure C# cryptography and compression library for .NET 10, paired with an optional GPU hashing companion package (`Glacier.Codec.Gpu`). It handles authenticated encryption, streaming and tree hashing, password key derivation, post-quantum key encapsulation, LZ4, and Zstandard directly over `Span<byte>` and unmanaged slab buffers.
+`Glacier.Codec` (`v1.6.0`) is a pure C# cryptography and compression library for .NET 10, paired with an optional GPU hashing companion package (`Glacier.Codec.Gpu`). It handles authenticated encryption, streaming and tree hashing, password key derivation, post-quantum key encapsulation and digital signatures, LZ4, and Zstandard directly over `Span<byte>` and unmanaged slab buffers.
 
 It targets storage engines, wire protocols, and backend services that need predictable latency and Native AOT compilation without C++ bindings or steady-state GC allocations. You can run every primitive through CPU vector fallbacks down to scalar code, or offload 64-byte single-block BLAKE3 and SHA-256 nonce search onto NVIDIA CUDA and Windows Direct3D 12 GPUs.
 
@@ -144,6 +144,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete 4-host matrix (`lo
 - [Architecture](docs/architecture.md) — Hardware capability tiering, slab pool lifecycle, BLAKE3 tree reduction, bitsliced AES fallback, PQC kernels, and GPU shader pipeline
 - [Benchmarks](docs/benchmarks.md) — Reproducible 4-host CPU and GPU telemetry, compression ratios, and hardware specs
 - [Adversarial Review Backlog](docs/adversarial-review-backlog.md) — Hardening history across Waves A–G and open tracking items
+- [Changelog](CHANGELOG.md) — Release history from `v1.0.1` through `v1.6.0`
 - [GPU Companion Package](src/Glacier.Codec.Gpu/README.md) — `Glacier.Codec.Gpu` package scope, direct COM D3D12, and CUDA PTX notes
 
 ## License & Credits
