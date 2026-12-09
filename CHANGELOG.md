@@ -2,6 +2,15 @@
 
 All notable changes to `Glacier.Codec` and `Glacier.Codec.Gpu` are documented here.
 
+## v1.7.0 (2026-12-09)
+
+Added carry-safe 56-bit arithmetic range coding and adaptive entropy models for neural and archival compression (`Glacier.Codec.Compression.Entropy`).
+
+- **`RangeEncoder` / `RangeDecoder`**: Carry-safe 56-bit arithmetic range coder supporting both fixed-bit (`totalBits <= 31`) and arbitrary `uint` total-frequency CDFs with zero-allocation span APIs.
+- **`QuantizedCdf`**: Monotonic probability-to-CDF quantizer with strict non-zero floor clamping for neural and statistical probability distributions.
+- **`AdaptiveByteModel` & `AdaptiveRangeCodec`**: Order-0 and Order-1 adaptive byte frequency models with 16x16 block-sum rescaling and automatic raw-fallback headroom.
+- **Verification**: Full `Glacier.Codec.Tests` suite passing in Release with zero warnings and full Native AOT compatibility.
+
 ## v1.6.0 (2026-12-05)
 
 Deep adversarial review, Wave A–G hardening, SIMD throughput optimizations, zero-dependency Native AOT Direct3D 12, and 4-host verification.
