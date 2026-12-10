@@ -2,13 +2,13 @@
 
 # Glacier.Codec
 
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?style=flat&logo=dotnet)](https://dotnet.microsoft.com/)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Codec.svg)](https://www.nuget.org/packages/Glacier.Codec/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-success)](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)
-[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-66fcf1.svg)](https://glaciersoftware.dev/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Codec` (`v1.6.0`) is a pure C# cryptography and compression library for .NET 10, paired with an optional GPU hashing companion package (`Glacier.Codec.Gpu`). It handles authenticated encryption, streaming and tree hashing, password key derivation, post-quantum key encapsulation and digital signatures, LZ4, and Zstandard directly over `Span<byte>` and unmanaged slab buffers.
+`Glacier.Codec` (`v1.6.0`) is a pure C# cryptography and compression library for .NET 10+, paired with an optional GPU hashing companion package (`Glacier.Codec.Gpu`). It handles authenticated encryption, streaming and tree hashing, password key derivation, post-quantum key encapsulation and digital signatures, LZ4, and Zstandard directly over `Span<byte>` and unmanaged slab buffers.
 
 It targets storage engines, wire protocols, and backend services that need predictable latency and Native AOT compilation without C++ bindings or steady-state GC allocations. You can run every primitive through CPU vector fallbacks down to scalar code, or offload 64-byte single-block BLAKE3 and SHA-256 nonce search onto NVIDIA CUDA and Windows Direct3D 12 GPUs.
 
