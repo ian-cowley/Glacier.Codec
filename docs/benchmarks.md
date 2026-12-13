@@ -5,7 +5,7 @@ All measurements below were collected in `v1.6.0` after Wave G optimizations and
 ## Methodology & Units
 
 - **Throughput units:** Metric SI (`1 GB/s = 10^9 bytes/s`, `1 MB/s = 10^6 bytes/s`, `1 MH/s = 10^6 hashes/s`).
-- **Runner:** `DirectBenchmarkRunner --direct --strict` (`benchmarks/Glacier.Codec.Benchmarks/DirectBenchmarkRunner.cs`) performs adaptive TieredPGO warmup, multi-sample medians, anti-DCE sinks, and strict per-op steady-state GC heap allocation checks (`GC.GetAllocatedBytesForCurrentThread()`).
+- **Runner:** `DirectBenchmarkRunner --direct --strict` (`benchmarks/Glacier.Codec.Benchmarks/DirectBenchmarkRunner.cs`) runs adaptive TieredPGO warmup, multi-sample medians, anti-DCE sinks, and strict per-op steady-state GC heap allocation checks (`GC.GetAllocatedBytesForCurrentThread()`).
 - **Compression payloads:** Compressible benchmarks use a 1 MB (`1,048,576 B`) structured log repeating a 113-byte record; incompressible benchmarks use 1 MB (`1,048,576 B`) PRNG bytes (`Random(1337)`).
 
 ## Reproducible Commands

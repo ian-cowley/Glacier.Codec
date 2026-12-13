@@ -28,7 +28,7 @@ Default thresholds (`HardwareArbiterOptions`) keep small streams (`< 1 MB` and `
 
 ## 2. Authenticated Encryption (AEAD)
 
-All AEAD ciphers implement `IAeadCipher` (`IDisposable`) on stateful cipher objects and expose static one-shot helpers. Decryption verifies authentication tags in constant time and zeroes or avoids exposing unauthenticated plaintext on mismatch. Callers must ensure input spans passed to `Decrypt` are not concurrently mutated and do not partially overlap output buffers.
+All AEAD ciphers implement `IAeadCipher` (`IDisposable`) on stateful cipher objects and expose static one-shot helpers. Decryption verifies authentication tags in constant time and zeroes or avoids exposing unauthenticated plaintext on mismatch. Callers must verify that input spans passed to `Decrypt` are not concurrently mutated and do not partially overlap output buffers.
 
 ### 2.1 AES-256-GCM (`Aes256Gcm` & `Aes256GcmCipher`)
 

@@ -5,6 +5,16 @@
 ## 1. Subsystem Topology
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TD
     Caller["Caller Span&lt;byte&gt; / Stream API"] --> Arbiter["HardwareArbiter & CpuCapabilities"]
     Arbiter --> Aead["AEAD & KDF Engine\n(Aes256Gcm, Aes256GcmSiv, ChaCha20, CommittingAead, Argon2id)"]
@@ -38,6 +48,16 @@ The test matrix verifies identical output across default intrinsics, `DOTNET_Ena
 - **`SecureMemory`** backs expanded AES round keys, GHASH $H$-tables, Argon2id secrets, KEM decapsulation keys, signing keys, and `GlacierEnvelope` staging buffers in 64-byte aligned unmanaged memory with lock-free reference-counted `SecureMemoryLease` / pin lifetimes and deterministic zeroization on `Dispose()`.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     Rent["UnmanagedSlabPool.Shared.Rent(size)"] --> Work["Kernel Execution over Span&lt;byte&gt;"]
     Work --> Zero["CryptographicOperations.ZeroMemory"]
@@ -50,7 +70,7 @@ flowchart LR
 - **Stitched & Tag-Before-Reveal AES-GCM (`AesGcmKernel.cs`, `AesGcmParallelEngine.cs`):** Single-threaded payloads `>= 128 B` on `AES-NI + VPCLMULQDQ` execute an 8-way stitched AES-NI + `Vector512` VPCLMULQDQ pipeline (`EncryptStitchedV512`); payloads `>= 8 MB` distribute across `AesGcmParallelEngine` worker threads, completing constant-time GHASH tag verification (`CryptographicOperations.FixedTimeEquals`) before decrypting into caller buffers. Single-threaded decryption zeroes the destination buffer on tag mismatch.
 - **Stack-Allocated NTT & Batched Keccak (`NttTransform`, `MlDsaNtt`, `KeccakBatched`):** `MlKemEngine`, `MlDsaEngine`, and `SlhDsaShakeEngine` execute AVX-512 / AVX2 / scalar NTT reductions ($q = 3329$ and $q = 8380417$) alongside 8-way AVX-512 / 4-way AVX2 batched Keccak (`KeccakBatched`) over stack/slab buffers with branchless FO implicit rejection and FIPS 204/205 strict canonical decoding.
 - **Streaming Unstructured LWE (`FrodoKemEngine` & `FrodoAes128`):** `FrodoKEM-976-AES` and `FrodoKEM-1344-AES` expand matrix $A$ in 4-row stripes using pipelined `AES-NI` / `ARM64` / bitsliced scalar `FrodoAes128` and SIMD `SampleN` / matrix-vector products over rented `UnmanagedSlabPool` slabs (zero steady-state GC allocation).
-- **Constant-Time Code-Based HQC (`HqcEngine`, `HqcGf2x`, `HqcCoding`):** `HQC-128`, `HQC-192`, and `HQC-256` Round-4 perform $\mathbb{F}_2[X]/(X^n - 1)$ polynomial multiplication via Karatsuba over `Pclmulqdq.V256` / `PCLMULQDQ` (or constant-time scalar fallback), SIMD `VectSetRandomFixedWeight`, padding-bit rejection, and constant-time Reed-Muller / Reed-Solomon decoding.
+- **Constant-Time Code-Based HQC (`HqcEngine`, `HqcGf2x`, `HqcCoding`):** `HQC-128`, `HQC-192`, and `HQC-256` Round-4 run $\mathbb{F}_2[X]/(X^n - 1)$ polynomial multiplication via Karatsuba over `Pclmulqdq.V256` / `PCLMULQDQ` (or constant-time scalar fallback), SIMD `VectSetRandomFixedWeight`, padding-bit rejection, and constant-time Reed-Muller / Reed-Solomon decoding.
 - **Zero-Alloc Hybrid Combiners (`HybridKem` & `HybridSignature`):** `HybridKem` combines any two KEMs with a stack-allocated `KeccakSponge` (`struct`) SHA3-256 combiner over `ss1 || ss2 || ct1 || ct2 || SHA3-256(pk1 || pk2) || domainLabel` (length-delimiting custom algorithm names). `HybridSignature` combines any two `ISignatureAlgorithm` engines with stack/slab-backed BLAKE3 domain-separated component contexts and fails closed unless both signatures verify.
 - **Bounded-Memory Signed Envelope Staging (`VerifiedPlaintextSpool`):** When `GlacierEnvelope` decrypts streams with `RequireSignatureBeforeRelease = true`, up to 4 MiB of plaintext is staged in unmanaged `SecureBuffer`s and larger payloads transparently spill into an ephemerally `Aes256GcmSiv`-encrypted `FileOptions.DeleteOnClose` temp file until `"GSIG"` authentication completes.
 - **Statistical Timing Verification:** `Category=ConstantTime` paired randomized `dudect` Welch *t*-tests in `Glacier.Codec.Tests` cover `ML-KEM-768`, `ML-DSA-65`, `ML-DSA-87`, `SLH-DSA-SHAKE-128f`, `FrodoKEM-976-AES`, `HQC-128`, `X25519`, `KeccakSponge.SamplePolyCBD_2`, `AES-256-GCM`, bitsliced scalar AES, and `Argon2id`.

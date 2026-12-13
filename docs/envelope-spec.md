@@ -219,7 +219,7 @@ Each payload chunk `i` (`0, 1, 2, ...`, checked `uint64`) has wire layout:
 1. **Empty Payload (`0` bytes):**
    - Encoder emits exactly **1** chunk (`chunkIndex = 0`, `ChunkFlags = 0x01`, `PlaintextLength = 0`, `Ciphertext = 0 B`, `Tag = 48 B`).
 2. **Exact Chunk Boundary (`k * ChunkSize` bytes, $k \ge 1$):**
-   - Encoder performs a **1-byte lookahead** using a separate 1-byte stack/local buffer (`stackalloc byte[1]` or local `byte`), NEVER inflating the `UnmanagedSlabPool.Shared.Rent(chunkSize)` rental to `chunkSize + 1` (so `MaxChunkSize == HugeSlabSize` stays within the 4 MiB pool tier):
+   - Encoder reads a **1-byte lookahead** using a separate 1-byte stack/local buffer (`stackalloc byte[1]` or local `byte`), NEVER inflating the `UnmanagedSlabPool.Shared.Rent(chunkSize)` rental to `chunkSize + 1` (so `MaxChunkSize == HugeSlabSize` stays within the 4 MiB pool tier):
      - If EOF (`0` lookahead bytes), `isFinal = true` on chunk `k - 1` (`L = ChunkSize`, no trailing 0-byte chunk).
      - If `1` lookahead byte exists, `isFinal = false` on chunk `k - 1` and the carried byte starts chunk `k`.
    - Guarantees `Span`-based and `Stream`-based `Encrypt` produce **byte-for-byte identical** envelopes across `0`, `ChunkSize - 1`, `ChunkSize`, and `ChunkSize + 1` payloads.
