@@ -76,7 +76,7 @@ int written = Lz4Codec.Compress(plaintext, compressed);
 - [Glacier.Remote](https://github.com/ian-cowley/Glacier.Remote) — Uses `HybridKem.MlKem1024Hqc256`, `Argon2id`, BLAKE3, and LZ4 for LAN desktop transport
 - [Glacier.Shield](https://github.com/ian-cowley/Glacier.Shield) — Audits systems for post-quantum readiness using matching FIPS 203/204/205 baselines
 - [Glacier.Storage](https://github.com/ian-cowley/Glacier.Storage) — Managed embedded database kernel using pure C# hashing and compression
-- [Glacier.Predict](https://github.com/ian-cowley/Glacier.Predict) — Protects live trading credentials with AES-256-GCM and `PBKDF2-SHA512`
+- [Glacier.Cluster](https://github.com/ian-cowley/Glacier.Cluster) — Encrypts multi-node DAG and Arrow IPC transport with `ML-KEM-1024 + HQC-256` and `AES-256-GCM`
 
 ## Credits & Support
 
