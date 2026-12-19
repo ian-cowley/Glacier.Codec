@@ -46,6 +46,10 @@ public struct SequenceExecutor
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int ResolveOffset(int offsetCode, int literalLength)
     {
+        if (offsetCode <= 0)
+        {
+            throw new InvalidDataException($"Invalid Zstd offsetCode ({offsetCode}); must be greater than zero.");
+        }
         int offset;
         if (literalLength > 0)
         {
@@ -147,6 +151,10 @@ public struct SequenceExecutor
         // 2. Copy match
         if (matchLength > 0)
         {
+            if (offset <= 0)
+            {
+                throw new InvalidDataException($"Invalid match offset ({offset}); must be greater than zero.");
+            }
             if ((ulong)offset > windowSize)
             {
                 throw new InvalidDataException($"Match offset ({offset}) exceeds Zstd frame Window_Size ({windowSize}).");

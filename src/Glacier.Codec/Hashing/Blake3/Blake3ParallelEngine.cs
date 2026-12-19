@@ -125,7 +125,7 @@ internal static unsafe class Blake3ParallelEngine
         if (Volatile.Read(ref remaining) != 0)
         {
             var spin = new SpinWait();
-            while (Volatile.Read(ref remaining) != 0 && !s_shutdown)
+            while (Volatile.Read(ref remaining) != 0)
             {
                 spin.SpinOnce();
             }
@@ -138,7 +138,7 @@ internal static unsafe class Blake3ParallelEngine
             if (Volatile.Read(ref slot.Completed) == 0)
             {
                 var spin = new SpinWait();
-                while (Volatile.Read(ref slot.Completed) == 0 && !s_shutdown)
+                while (Volatile.Read(ref slot.Completed) == 0)
                 {
                     spin.SpinOnce();
                 }

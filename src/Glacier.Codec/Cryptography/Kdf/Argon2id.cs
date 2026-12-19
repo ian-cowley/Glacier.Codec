@@ -387,7 +387,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
         if (Volatile.Read(ref remaining) != 0)
         {
             var sw = new SpinWait();
-            while (Volatile.Read(ref remaining) != 0 && !s_shutdown)
+            while (Volatile.Read(ref remaining) != 0)
             {
                 sw.SpinOnce();
             }
@@ -400,7 +400,7 @@ public sealed class Argon2id : IKeyDerivationFunction, IDisposable
             if (Volatile.Read(ref slot.Completed) == 0)
             {
                 var sw = new SpinWait();
-                while (Volatile.Read(ref slot.Completed) == 0 && !s_shutdown)
+                while (Volatile.Read(ref slot.Completed) == 0)
                 {
                     sw.SpinOnce();
                 }
