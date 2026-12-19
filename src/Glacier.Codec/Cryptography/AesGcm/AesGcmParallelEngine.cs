@@ -135,7 +135,7 @@ internal static unsafe class AesGcmParallelEngine
         if (Volatile.Read(ref remaining) != 0)
         {
             var spin = new SpinWait();
-            while (Volatile.Read(ref remaining) != 0 && !s_shutdown)
+            while (Volatile.Read(ref remaining) != 0)
             {
                 spin.SpinOnce();
             }
@@ -148,7 +148,7 @@ internal static unsafe class AesGcmParallelEngine
             if (Volatile.Read(ref slot.Completed) == 0)
             {
                 var spin = new SpinWait();
-                while (Volatile.Read(ref slot.Completed) == 0 && !s_shutdown)
+                while (Volatile.Read(ref slot.Completed) == 0)
                 {
                     spin.SpinOnce();
                 }
@@ -181,6 +181,9 @@ internal static unsafe class AesGcmParallelEngine
             WorkerSlot slot = s_workers[claimedSlots[i]];
             slot.Error = null;
             slot.RemainingPtr = null;
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                    System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref slot.State, 1)));
             Volatile.Write(ref slot.Claimed, 0);
         }
     }
@@ -489,6 +492,7 @@ internal static unsafe class AesGcmParallelEngine
                 Vector128<ulong> yAccum;
                 int remaining = 0;
                 bool dispatched = false;
+                bool decryptSucceeded = false;
                 WorkerState localState = default;
 
                 try
@@ -594,8 +598,8 @@ internal static unsafe class AesGcmParallelEngine
                     }
 
                     ExecuteWorkerJob(ref localState);
-
                     WaitForClaimedWorkers(ref remaining, activeSlots);
+                    decryptSucceeded = true;
                     return true;
                 }
                 finally
@@ -603,6 +607,10 @@ internal static unsafe class AesGcmParallelEngine
                     if (dispatched)
                     {
                         WaitForClaimedWorkers(ref remaining, activeSlots, throwOnErrorOrShutdown: false);
+                    }
+                    if (!decryptSucceeded)
+                    {
+                        CryptographicOperations.ZeroMemory(plaintext.Slice(0, ciphertext.Length));
                     }
                     ReleaseWorkerSlots(activeSlots);
                 }

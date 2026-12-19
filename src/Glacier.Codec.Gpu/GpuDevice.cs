@@ -14,7 +14,8 @@ public sealed class GpuDevice : IDisposable
     private readonly string _computeCapability;
     private readonly int _smCount;
     private readonly long _totalMemoryBytes;
-    private bool _disposed;
+    private int _disposed;
+    internal readonly object LifecycleLock = new();
 
     public int DeviceOrdinal => _deviceOrdinal;
     public string DeviceName => _deviceName;
@@ -22,7 +23,7 @@ public sealed class GpuDevice : IDisposable
     public int MultiprocessorCount => _smCount;
     public long TotalMemoryBytes => _totalMemoryBytes;
     public IntPtr ContextHandle => _context;
-    internal bool IsDisposed => _disposed;
+    internal bool IsDisposed => System.Threading.Volatile.Read(ref _disposed) != 0;
 
     private GpuDevice(int ordinal, IntPtr context, string name, string cc, int smCount, long memBytes)
     {
@@ -80,7 +81,7 @@ public sealed class GpuDevice : IDisposable
     /// </summary>
     public void MakeCurrent()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         CuDriver.Check(CuDriver.CtxSetCurrent(_context), "cuCtxSetCurrent");
     }
 
@@ -89,21 +90,26 @@ public sealed class GpuDevice : IDisposable
     /// </summary>
     public void Synchronize()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        MakeCurrent();
-        CuDriver.Check(CuDriver.CtxSynchronize(), "cuCtxSynchronize");
+        lock (LifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            MakeCurrent();
+            CuDriver.Check(CuDriver.CtxSynchronize(), "cuCtxSynchronize");
+        }
     }
 
     public void Dispose()
     {
-        if (!_disposed)
+        lock (LifecycleLock)
         {
-            if (_context != IntPtr.Zero)
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                CuDriver.CtxDestroy(_context);
-                _context = IntPtr.Zero;
+                if (_context != IntPtr.Zero)
+                {
+                    CuDriver.CtxDestroy(_context);
+                    _context = IntPtr.Zero;
+                }
             }
-            _disposed = true;
         }
     }
 }

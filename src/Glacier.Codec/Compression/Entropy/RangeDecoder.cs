@@ -48,7 +48,8 @@ public ref struct RangeDecoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly uint GetTarget(int totalBits)
     {
-        Debug.Assert(totalBits is >= 1 and <= MaxTotalBits);
+        if (totalBits is < 1 or > MaxTotalBits)
+            throw new ArgumentOutOfRangeException(nameof(totalBits), $"totalBits must be in [1, {MaxTotalBits}].");
 
         ulong scale = _range >> totalBits;
         ulong target = _code / scale;
@@ -63,9 +64,12 @@ public ref struct RangeDecoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Update(uint cdfLow, uint freq, int totalBits)
     {
-        Debug.Assert(totalBits is >= 1 and <= MaxTotalBits);
-        Debug.Assert(freq >= 1);
-        Debug.Assert((ulong)cdfLow + freq <= (1UL << totalBits));
+        if (totalBits is < 1 or > MaxTotalBits)
+            throw new ArgumentOutOfRangeException(nameof(totalBits), $"totalBits must be in [1, {MaxTotalBits}].");
+        if (freq == 0)
+            throw new ArgumentOutOfRangeException(nameof(freq), "Frequency must be >= 1.");
+        if ((ulong)cdfLow + freq > (1UL << totalBits))
+            throw new ArgumentOutOfRangeException(nameof(freq), "cdfLow + freq exceeds 1 << totalBits.");
 
         ulong scale = _range >> totalBits;
         _code -= scale * cdfLow;
@@ -109,7 +113,8 @@ public ref struct RangeDecoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly uint GetTargetWithTotal(uint total)
     {
-        Debug.Assert(total >= 1);
+        if (total == 0)
+            throw new ArgumentOutOfRangeException(nameof(total), "Total frequency must be >= 1.");
 
         ulong scale = _range / total;
         ulong target = _code / scale;
@@ -123,9 +128,12 @@ public ref struct RangeDecoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void UpdateWithTotal(uint cdfLow, uint freq, uint total)
     {
-        Debug.Assert(total >= 1);
-        Debug.Assert(freq >= 1);
-        Debug.Assert((ulong)cdfLow + freq <= total);
+        if (total == 0)
+            throw new ArgumentOutOfRangeException(nameof(total), "Total frequency must be >= 1.");
+        if (freq == 0)
+            throw new ArgumentOutOfRangeException(nameof(freq), "Frequency must be >= 1.");
+        if ((ulong)cdfLow + freq > total)
+            throw new ArgumentOutOfRangeException(nameof(freq), "cdfLow + freq exceeds total.");
 
         ulong scale = _range / total;
         _code -= scale * cdfLow;

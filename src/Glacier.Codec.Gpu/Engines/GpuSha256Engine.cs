@@ -147,39 +147,50 @@ public sealed class GpuSha256Engine : IDisposable
         nuint outBytes = (nuint)expectedOutputLen;
 
         lock (_execLock)
+        lock (_device.LifecycleLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _device.MakeCurrent();
             EnsureBatchCapacityLocked(inBytes, outBytes);
 
             fixed (byte* pIn = inputBlocks)
-            {
-                CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dBatchIn, (IntPtr)pIn, inBytes, _stream), "cuMemcpyHtoDAsync(dInput)");
-            }
-
-            uint blocks = (uint)blocks64;
-            uint totalBlocks = (uint)blockCount;
-            IntPtr dIn = _dBatchIn;
-            IntPtr dOut = _dBatchOut;
-
-            void** pArgs = stackalloc void*[3];
-            pArgs[0] = &dIn;
-            pArgs[1] = &dOut;
-            pArgs[2] = &totalBlocks;
-
-            CuDriver.Check(CuDriver.LaunchKernel(
-                _fnBatch,
-                blocks, 1, 1,
-                threadsPerBlock, 1, 1,
-                0, _stream,
-                (IntPtr)pArgs, IntPtr.Zero), "cuLaunchKernel(sha256_batch)");
-
             fixed (byte* pOut = outputHashes)
             {
-                CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pOut, _dBatchOut, outBytes, _stream), "cuMemcpyDtoHAsync(dOutput)");
-            }
+                bool enqueued = false;
+                try
+                {
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dBatchIn, (IntPtr)pIn, inBytes, _stream), "cuMemcpyHtoDAsync(dInput)");
+                    enqueued = true;
 
-            CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize");
+                    uint blocks = (uint)blocks64;
+                    uint totalBlocks = (uint)blockCount;
+                    IntPtr dIn = _dBatchIn;
+                    IntPtr dOut = _dBatchOut;
+
+                    void** pArgs = stackalloc void*[3];
+                    pArgs[0] = &dIn;
+                    pArgs[1] = &dOut;
+                    pArgs[2] = &totalBlocks;
+
+                    CuDriver.Check(CuDriver.LaunchKernel(
+                        _fnBatch,
+                        blocks, 1, 1,
+                        threadsPerBlock, 1, 1,
+                        0, _stream,
+                        (IntPtr)pArgs, IntPtr.Zero), "cuLaunchKernel(sha256_batch)");
+
+                    CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pOut, _dBatchOut, outBytes, _stream), "cuMemcpyDtoHAsync(dOutput)");
+                    CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize");
+                    enqueued = false;
+                }
+                finally
+                {
+                    if (enqueued)
+                    {
+                        CuDriver.StreamSynchronize(_stream);
+                    }
+                }
+            }
         }
     }
 
@@ -211,6 +222,7 @@ public sealed class GpuSha256Engine : IDisposable
         try
         {
             lock (_execLock)
+            lock (_device.LifecycleLock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 _device.MakeCurrent();
@@ -218,48 +230,74 @@ public sealed class GpuSha256Engine : IDisposable
 
                 fixed (byte* pTmpl = blockTemplate)
                 {
-                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dTemplate, (IntPtr)pTmpl, 64, _stream), "cuMemcpyHtoDAsync(dTemplate)");
+                    bool enqueued = false;
+                    try
+                    {
+                        CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dTemplate, (IntPtr)pTmpl, 64, _stream), "cuMemcpyHtoDAsync(dTemplate)");
+                        enqueued = true;
+
+                        CuDriver.Check(CuDriver.MemsetD8Async(_dCount, 0, sizeof(uint), _stream), "cuMemsetD8Async(dCount)");
+
+                        uint threadsPerBlock = 256;
+                        uint blocks = (uint)(((ulong)searchCount + threadsPerBlock - 1) / threadsPerBlock);
+                        IntPtr dTmpl = _dTemplate;
+                        IntPtr dCnt = _dCount;
+                        IntPtr dRes = _dResults;
+
+                        void** pArgs = stackalloc void*[7];
+                        pArgs[0] = &dTmpl;
+                        pArgs[1] = &baseNonce;
+                        pArgs[2] = &targetZerosMask;
+                        pArgs[3] = &searchCount;
+                        pArgs[4] = &dCnt;
+                        pArgs[5] = &dRes;
+                        pArgs[6] = &maxResults;
+
+                        CuDriver.Check(CuDriver.LaunchKernel(
+                            _fnNonceSearch,
+                            blocks, 1, 1,
+                            threadsPerBlock, 1, 1,
+                            0, _stream,
+                            (IntPtr)pArgs, IntPtr.Zero), "cuLaunchKernel(sha256_nonce_search)");
+
+                        uint foundCount = 0;
+                        CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(&foundCount), _dCount, sizeof(uint), _stream), "cuMemcpyDtoHAsync(dCount)");
+                        CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize(dCount)");
+                        enqueued = false;
+
+                        uint returnCount = Math.Min(foundCount, maxResults);
+                        if (returnCount == 0) return Array.Empty<uint>();
+
+                        uint[] results = new uint[returnCount];
+                        fixed (uint* pRes = results)
+                        {
+                            bool resEnqueued = false;
+                            try
+                            {
+                                CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pRes, _dResults, (nuint)returnCount * sizeof(uint), _stream), "cuMemcpyDtoHAsync(dResults)");
+                                resEnqueued = true;
+                                CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize(dResults)");
+                                resEnqueued = false;
+                            }
+                            finally
+                            {
+                                if (resEnqueued)
+                                {
+                                    CuDriver.StreamSynchronize(_stream);
+                                }
+                            }
+                        }
+
+                        return results;
+                    }
+                    finally
+                    {
+                        if (enqueued)
+                        {
+                            CuDriver.StreamSynchronize(_stream);
+                        }
+                    }
                 }
-
-                CuDriver.Check(CuDriver.MemsetD8Async(_dCount, 0, sizeof(uint), _stream), "cuMemsetD8Async(dCount)");
-
-                uint threadsPerBlock = 256;
-                uint blocks = (uint)(((ulong)searchCount + threadsPerBlock - 1) / threadsPerBlock);
-                IntPtr dTmpl = _dTemplate;
-                IntPtr dCnt = _dCount;
-                IntPtr dRes = _dResults;
-
-                void** pArgs = stackalloc void*[7];
-                pArgs[0] = &dTmpl;
-                pArgs[1] = &baseNonce;
-                pArgs[2] = &targetZerosMask;
-                pArgs[3] = &searchCount;
-                pArgs[4] = &dCnt;
-                pArgs[5] = &dRes;
-                pArgs[6] = &maxResults;
-
-                CuDriver.Check(CuDriver.LaunchKernel(
-                    _fnNonceSearch,
-                    blocks, 1, 1,
-                    threadsPerBlock, 1, 1,
-                    0, _stream,
-                    (IntPtr)pArgs, IntPtr.Zero), "cuLaunchKernel(sha256_nonce_search)");
-
-                uint foundCount = 0;
-                CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(&foundCount), _dCount, sizeof(uint), _stream), "cuMemcpyDtoHAsync(dCount)");
-                CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize(dCount)");
-
-                uint returnCount = Math.Min(foundCount, maxResults);
-                if (returnCount == 0) return Array.Empty<uint>();
-
-                uint[] results = new uint[returnCount];
-                fixed (uint* pRes = results)
-                {
-                    CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pRes, _dResults, (nuint)returnCount * sizeof(uint), _stream), "cuMemcpyDtoHAsync(dResults)");
-                }
-                CuDriver.Check(CuDriver.StreamSynchronize(_stream), "cuStreamSynchronize(dResults)");
-
-                return results;
             }
         }
         finally
@@ -271,6 +309,7 @@ public sealed class GpuSha256Engine : IDisposable
     public void Dispose()
     {
         lock (_execLock)
+        lock (_device.LifecycleLock)
         {
             if (!_disposed)
             {
