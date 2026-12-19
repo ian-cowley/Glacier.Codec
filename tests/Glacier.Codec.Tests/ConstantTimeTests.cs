@@ -2,11 +2,15 @@ namespace Glacier.Codec.Tests;
 
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Glacier.Codec.Cryptography.AesGcm;
+using Glacier.Codec.Cryptography.ChaCha20Poly1305;
 using Glacier.Codec.Cryptography.EllipticCurve;
+using Glacier.Codec.Cryptography.Kdf;
 using Glacier.Codec.Cryptography.PostQuantum;
+using Glacier.Codec.Hashing.Blake3;
 using Xunit;
 
 /// <summary>
@@ -19,11 +23,30 @@ public sealed class ConstantTimeTests
 {
     private const double ConstantTimeThreshold = 10.0;
 
+    private static readonly bool s_strictMode = string.Equals(
+        Environment.GetEnvironmentVariable("GLACIER_DUDECT_STRICT"), "1", StringComparison.Ordinal);
+
+    private static readonly bool s_deepMode = string.Equals(
+        Environment.GetEnvironmentVariable("GLACIER_DUDECT_DEEP"), "1", StringComparison.Ordinal);
+
+    private static double ActiveThreshold =>
+        double.TryParse(
+            Environment.GetEnvironmentVariable("GLACIER_DUDECT_THRESHOLD"),
+            NumberStyles.Float,
+            CultureInfo.InvariantCulture,
+            out double custom) && double.IsFinite(custom) && custom > 0
+            ? custom
+            : (s_strictMode ? 4.5 : ConstantTimeThreshold);
+
+    // In strict nightly mode, fail if |t_p95| > 4.5 across 2 consecutive runs.
+    private static int MaxTrials => s_strictMode ? 2 : 3;
+
     private static double MeasurePairedT(
         Action class0,
         Action class1,
         int warmupRounds = 400,
-        int pairsPerRun = 1500)
+        int pairsPerRun = 1500,
+        int seed = 0x5EED_D0DE)
     {
         var warmupClock = Stopwatch.StartNew();
         for (int i = 0; i < warmupRounds; i++)
@@ -39,7 +62,7 @@ public sealed class ConstantTimeTests
 
         long[] diffs = new long[pairsPerRun];
         long[] absDiffs = new long[pairsPerRun];
-        var rng = new Random(0x5EED_D0DE);
+        var rng = new Random(seed);
 
         for (int i = 0; i < pairsPerRun; i++)
         {
@@ -112,21 +135,23 @@ public sealed class ConstantTimeTests
 
     private static void AssertConstantTime(Action class0, Action class1, int pairs = 1500)
     {
+        double threshold = ActiveThreshold;
+        int maxTrials = MaxTrials;
         double minAbsT = double.MaxValue;
-        for (int attempt = 0; attempt < 3; attempt++)
+        for (int attempt = 0; attempt < maxTrials; attempt++)
         {
-            double t = Math.Abs(MeasurePairedT(class0, class1, warmupRounds: 400, pairsPerRun: pairs));
+            double t = Math.Abs(MeasurePairedT(class0, class1, warmupRounds: 400, pairsPerRun: pairs, seed: 0x5EED_D0DE ^ attempt));
             if (t < minAbsT)
             {
                 minAbsT = t;
             }
-            if (t < ConstantTimeThreshold)
+            if (t <= threshold)
             {
                 return;
             }
         }
 
-        Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} >= {ConstantTimeThreshold:F1} across 3 trials.");
+        Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} > {threshold:F1} across {maxTrials} trials.");
     }
 
     private static double MeasurePairedTPrepared(
@@ -134,7 +159,8 @@ public sealed class ConstantTimeTests
         Action prep1,
         Action target,
         int warmupRounds = 400,
-        int pairsPerRun = 1200)
+        int pairsPerRun = 1200,
+        int seed = 0x5EED_D0DE)
     {
         var warmupClock = Stopwatch.StartNew();
         for (int i = 0; i < warmupRounds; i++)
@@ -150,7 +176,7 @@ public sealed class ConstantTimeTests
 
         long[] diffs = new long[pairsPerRun];
         long[] absDiffs = new long[pairsPerRun];
-        var rng = new Random(0x5EED_D0DE);
+        var rng = new Random(seed);
 
         for (int i = 0; i < pairsPerRun; i++)
         {
@@ -192,21 +218,23 @@ public sealed class ConstantTimeTests
 
     private static void AssertConstantTimePrepared(Action prep0, Action prep1, Action target, int pairs = 1200)
     {
+        double threshold = ActiveThreshold;
+        int maxTrials = MaxTrials;
         double minAbsT = double.MaxValue;
-        for (int attempt = 0; attempt < 3; attempt++)
+        for (int attempt = 0; attempt < maxTrials; attempt++)
         {
-            double t = Math.Abs(MeasurePairedTPrepared(prep0, prep1, target, warmupRounds: 400, pairsPerRun: pairs));
+            double t = Math.Abs(MeasurePairedTPrepared(prep0, prep1, target, warmupRounds: 400, pairsPerRun: pairs, seed: 0x5EED_D0DE ^ attempt));
             if (t < minAbsT)
             {
                 minAbsT = t;
             }
-            if (t < ConstantTimeThreshold)
+            if (t <= threshold)
             {
                 return;
             }
         }
 
-        Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} >= {ConstantTimeThreshold:F1} across 3 trials.");
+        Assert.Fail($"Potential timing side-channel detected: minimum |t| = {minAbsT:F2} > {threshold:F1} across {maxTrials} trials.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -223,6 +251,84 @@ public sealed class ConstantTimeTests
             ok += cipher.Decrypt(ct, default, nonce, tag, outPt) ? 1 : 0;
         }
         s_sink = ok;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunChaChaDecryptBatch(
+        ChaCha20Poly1305Cipher cipher,
+        byte[] ct,
+        byte[] nonce,
+        byte[] tag,
+        byte[] outPt)
+    {
+        int ok = 0;
+        for (int r = 0; r < 32; r++)
+        {
+            ok += cipher.Decrypt(ct, default, nonce, tag, outPt) ? 1 : 0;
+        }
+        s_sink = ok;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunXChaChaDecryptBatch(
+        XChaCha20Poly1305Cipher cipher,
+        byte[] ct,
+        byte[] nonce,
+        byte[] tag,
+        byte[] outPt)
+    {
+        int ok = 0;
+        for (int r = 0; r < 32; r++)
+        {
+            ok += cipher.Decrypt(ct, default, nonce, tag, outPt) ? 1 : 0;
+        }
+        s_sink = ok;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunBlake3KeyedMacBatch(
+        Blake3Hasher hasher,
+        byte[] key,
+        byte[] msg,
+        byte[] hashOut)
+    {
+        int acc = 0;
+        for (int r = 0; r < 32; r++)
+        {
+            hasher.SetKey(key);
+            hasher.Append(msg);
+            hasher.Finalize(hashOut);
+            acc += hashOut[0];
+        }
+        s_sink = acc;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunKemDecaps(
+        IKeyEncapsulationMechanism kem,
+        byte[] sk,
+        byte[] ct,
+        byte[] ssOut)
+    {
+        kem.Decapsulate(sk, ct, ssOut);
+        s_sink = ssOut[0];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunMlDsaVerify(
+        MlDsaEngine engine,
+        byte[] pk,
+        byte[] msg,
+        byte[] sig)
+    {
+        s_sink = engine.Verify(pk, msg, sig) ? 1 : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunArgon2idDerive(byte[] password, byte[] salt, byte[] dkOut)
+    {
+        Argon2id.DeriveKey(password, salt, dkOut, iterations: 1, memoryKb: 1024, parallelism: 1);
+        s_sink = dkOut[0];
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -483,5 +589,245 @@ public sealed class ConstantTimeTests
                 s_sink = ssOut[0];
             },
             pairs: 250);
+    }
+
+    [Fact]
+    public void Dudect_ChaCha20Poly1305_Decrypt_TagMismatchFirstVsLastByte_IsConstantTime()
+    {
+        byte[] key = new byte[ChaCha20Poly1305Cipher.KeySize];
+        byte[] nonce = new byte[ChaCha20Poly1305Cipher.NonceSize];
+        byte[] pt = new byte[256];
+        RandomNumberGenerator.Fill(key);
+        RandomNumberGenerator.Fill(nonce);
+        RandomNumberGenerator.Fill(pt);
+
+        byte[] ct = new byte[256];
+        byte[] tag = new byte[ChaCha20Poly1305Cipher.TagSize];
+        using var cipher = new ChaCha20Poly1305Cipher(key);
+        cipher.Encrypt(pt, default, nonce, ct, tag);
+
+        byte[] badTagFirst = (byte[])tag.Clone();
+        badTagFirst[0] ^= 0x01;
+        byte[] badTagLast = (byte[])tag.Clone();
+        badTagLast[15] ^= 0x01;
+        byte[] workingTag = new byte[ChaCha20Poly1305Cipher.TagSize];
+        byte[] outPt = new byte[256];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(badTagFirst, 0, workingTag, 0, workingTag.Length),
+            () => Buffer.BlockCopy(badTagLast, 0, workingTag, 0, workingTag.Length),
+            () => RunChaChaDecryptBatch(cipher, ct, nonce, workingTag, outPt),
+            pairs: 1200);
+    }
+
+    [Fact]
+    public void Dudect_XChaCha20Poly1305_Decrypt_TagMismatchFirstVsLastByte_IsConstantTime()
+    {
+        byte[] key = new byte[XChaCha20Poly1305Cipher.KeySize];
+        byte[] nonce = new byte[XChaCha20Poly1305Cipher.NonceSize];
+        byte[] pt = new byte[256];
+        RandomNumberGenerator.Fill(key);
+        RandomNumberGenerator.Fill(nonce);
+        RandomNumberGenerator.Fill(pt);
+
+        byte[] ct = new byte[256];
+        byte[] tag = new byte[XChaCha20Poly1305Cipher.TagSize];
+        using var cipher = new XChaCha20Poly1305Cipher(key);
+        cipher.Encrypt(pt, default, nonce, ct, tag);
+
+        byte[] badTagFirst = (byte[])tag.Clone();
+        badTagFirst[0] ^= 0x01;
+        byte[] badTagLast = (byte[])tag.Clone();
+        badTagLast[15] ^= 0x01;
+        byte[] workingTag = new byte[XChaCha20Poly1305Cipher.TagSize];
+        byte[] outPt = new byte[256];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(badTagFirst, 0, workingTag, 0, workingTag.Length),
+            () => Buffer.BlockCopy(badTagLast, 0, workingTag, 0, workingTag.Length),
+            () => RunXChaChaDecryptBatch(cipher, ct, nonce, workingTag, outPt),
+            pairs: 1200);
+    }
+
+    [Fact]
+    public void Dudect_Blake3_KeyedMac_ZeroVsHighEntropy_IsConstantTime()
+    {
+        byte[] keyZero = new byte[32];
+        byte[] keyRand = new byte[32];
+        byte[] msgZero = new byte[256];
+        byte[] msgRand = new byte[256];
+        RandomNumberGenerator.Fill(keyRand);
+        RandomNumberGenerator.Fill(msgRand);
+
+        byte[] workingKey = new byte[32];
+        byte[] workingMsg = new byte[256];
+        byte[] hashOut = new byte[32];
+        using var hasher = new Blake3Hasher();
+
+        AssertConstantTimePrepared(
+            () =>
+            {
+                Buffer.BlockCopy(keyZero, 0, workingKey, 0, workingKey.Length);
+                Buffer.BlockCopy(msgZero, 0, workingMsg, 0, workingMsg.Length);
+            },
+            () =>
+            {
+                Buffer.BlockCopy(keyRand, 0, workingKey, 0, workingKey.Length);
+                Buffer.BlockCopy(msgRand, 0, workingMsg, 0, workingMsg.Length);
+            },
+            () => RunBlake3KeyedMacBatch(hasher, workingKey, workingMsg, hashOut),
+            pairs: 1200);
+    }
+
+    [Fact]
+    public void Dudect_XWing_Decapsulate_ValidVsTamperedAndLowOrderX25519_IsConstantTime()
+    {
+        XWing kem = XWing.Instance;
+        byte[] pk = new byte[XWing.PublicKeyBytes];
+        byte[] sk = new byte[XWing.SecretKeyBytes];
+        kem.GenerateKeyPair(pk, sk);
+
+        byte[] validCt = new byte[XWing.CiphertextBytes];
+        byte[] ssOut = new byte[XWing.SharedSecretBytes];
+        kem.Encapsulate(pk, validCt, ssOut);
+
+        byte[] tamperedCt = (byte[])validCt.Clone();
+        tamperedCt[0] ^= 0x01;
+        Array.Clear(tamperedCt, MlKem768.CiphertextBytes, 32); // all-zero low-order X25519 point
+        byte[] workingCt = new byte[XWing.CiphertextBytes];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(validCt, 0, workingCt, 0, workingCt.Length),
+            () => Buffer.BlockCopy(tamperedCt, 0, workingCt, 0, workingCt.Length),
+            () => RunKemDecaps(kem, sk, workingCt, ssOut),
+            pairs: 400);
+    }
+
+    [Fact]
+    public void Dudect_Hqc192_Decapsulate_ValidVsTamperedCiphertext_IsConstantTime()
+    {
+        Hqc192 kem = HqcEngine.Hqc192;
+        byte[] pk = new byte[Hqc192.PublicKeyBytes];
+        byte[] sk = new byte[Hqc192.SecretKeyBytes];
+        kem.GenerateKeyPair(pk, sk);
+
+        byte[] validCt = new byte[Hqc192.CiphertextBytes];
+        byte[] ssOut = new byte[Hqc192.SharedSecretBytes];
+        kem.Encapsulate(pk, validCt, ssOut);
+
+        byte[] tamperedCt = (byte[])validCt.Clone();
+        tamperedCt[0] ^= 0xFF;
+        tamperedCt[Hqc192.CiphertextBytes - 1] ^= 0x01;
+        byte[] workingCt = new byte[Hqc192.CiphertextBytes];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(validCt, 0, workingCt, 0, workingCt.Length),
+            () => Buffer.BlockCopy(tamperedCt, 0, workingCt, 0, workingCt.Length),
+            () => RunKemDecaps(kem, sk, workingCt, ssOut),
+            pairs: 160);
+    }
+
+    [Fact]
+    public void Dudect_Hqc256_Decapsulate_ValidVsTamperedCiphertext_IsConstantTime()
+    {
+        Hqc256 kem = HqcEngine.Hqc256;
+        byte[] pk = new byte[Hqc256.PublicKeyBytes];
+        byte[] sk = new byte[Hqc256.SecretKeyBytes];
+        kem.GenerateKeyPair(pk, sk);
+
+        byte[] validCt = new byte[Hqc256.CiphertextBytes];
+        byte[] ssOut = new byte[Hqc256.SharedSecretBytes];
+        kem.Encapsulate(pk, validCt, ssOut);
+
+        byte[] tamperedCt = (byte[])validCt.Clone();
+        tamperedCt[0] ^= 0xFF;
+        tamperedCt[Hqc256.CiphertextBytes - 1] ^= 0x01;
+        byte[] workingCt = new byte[Hqc256.CiphertextBytes];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(validCt, 0, workingCt, 0, workingCt.Length),
+            () => Buffer.BlockCopy(tamperedCt, 0, workingCt, 0, workingCt.Length),
+            () => RunKemDecaps(kem, sk, workingCt, ssOut),
+            pairs: 100);
+    }
+
+    [Fact]
+    public void Dudect_MlDsa65_Verify_ValidVsTamperedMessageSameSignature_IsConstantTime()
+    {
+        MlDsaEngine dsa = MlDsaEngine.MlDsa65;
+        byte[] pk = new byte[MlDsa65.PublicKeyBytes];
+        byte[] sk = new byte[MlDsa65.SecretKeyBytes];
+        dsa.GenerateKeyPair(pk, sk);
+
+        byte[] validMsg = new byte[64];
+        RandomNumberGenerator.Fill(validMsg);
+        byte[] sig = new byte[MlDsa65.SignatureBytes];
+        dsa.Sign(sk, validMsg, sig);
+
+        byte[] tamperedMsg = (byte[])validMsg.Clone();
+        tamperedMsg[0] ^= 0x01;
+        byte[] workingMsg = new byte[64];
+
+        // Identical signature keeps public SampleInBall(cTilde) work fixed, isolating mu/cTildePrime/FixedTimeEquals.
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(validMsg, 0, workingMsg, 0, workingMsg.Length),
+            () => Buffer.BlockCopy(tamperedMsg, 0, workingMsg, 0, workingMsg.Length),
+            () => RunMlDsaVerify(dsa, pk, workingMsg, sig),
+            pairs: 400);
+    }
+
+    [Fact]
+    public void Dudect_MlDsa87_Verify_ValidVsTamperedMessageSameSignature_IsConstantTime()
+    {
+        MlDsaEngine dsa = MlDsaEngine.MlDsa87;
+        byte[] pk = new byte[MlDsa87.PublicKeyBytes];
+        byte[] sk = new byte[MlDsa87.SecretKeyBytes];
+        dsa.GenerateKeyPair(pk, sk);
+
+        byte[] validMsg = new byte[64];
+        RandomNumberGenerator.Fill(validMsg);
+        byte[] sig = new byte[MlDsa87.SignatureBytes];
+        dsa.Sign(sk, validMsg, sig);
+
+        byte[] tamperedMsg = (byte[])validMsg.Clone();
+        tamperedMsg[0] ^= 0x01;
+        byte[] workingMsg = new byte[64];
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(validMsg, 0, workingMsg, 0, workingMsg.Length),
+            () => Buffer.BlockCopy(tamperedMsg, 0, workingMsg, 0, workingMsg.Length),
+            () => RunMlDsaVerify(dsa, pk, workingMsg, sig),
+            pairs: 300);
+    }
+
+    [Fact]
+    public void Dudect_Argon2id_DeriveKey_ZeroVsHighEntropyPassword_IsConstantTime()
+    {
+        byte[] pwZero = new byte[32];
+        byte[][] pwRandPool = new byte[16][];
+        for (int i = 0; i < pwRandPool.Length; i++)
+        {
+            pwRandPool[i] = new byte[32];
+            RandomNumberGenerator.Fill(pwRandPool[i]);
+        }
+        int randIdx = 0;
+        byte[] salt = new byte[16];
+        byte[] workingPw = new byte[32];
+        byte[] dkOut = new byte[32];
+        RandomNumberGenerator.Fill(salt);
+
+        // Rotate across 16 random passwords to average out Argon2d data-dependent memory-walk cache effects.
+        // Deep nightly mode runs 5,000 pairs (= 10,000 Argon2id traces); local runs 400 pairs (= 800 traces).
+        int pairs = s_deepMode ? 5000 : 400;
+
+        AssertConstantTimePrepared(
+            () => Buffer.BlockCopy(pwZero, 0, workingPw, 0, workingPw.Length),
+            () =>
+            {
+                byte[] pw = pwRandPool[randIdx++ & 15];
+                Buffer.BlockCopy(pw, 0, workingPw, 0, workingPw.Length);
+            },
+            () => RunArgon2idDerive(workingPw, salt, dkOut),
+            pairs: pairs);
     }
 }
