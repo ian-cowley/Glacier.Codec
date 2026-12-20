@@ -58,3 +58,10 @@ Thumbs.db
 *.stackdump
 TestResults/
 *.log
+
+# Fuzzing & mutation testing local outputs
+fuzz-out/
+fuzz-corpus/
+fuzz-artifacts/
+.tools/
+StrykerOutput/

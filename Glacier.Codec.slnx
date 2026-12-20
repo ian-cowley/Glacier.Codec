@@ -14,4 +14,7 @@
   <Folder Name="/examples/">
     <Project Path="examples/Glacier.Codec.PqcExamples/Glacier.Codec.PqcExamples.csproj" />
   </Folder>
+  <Folder Name="/fuzz/">
+    <Project Path="fuzz/Glacier.Codec.Fuzz/Glacier.Codec.Fuzz.csproj" />
+  </Folder>
 </Solution>
