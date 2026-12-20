@@ -21,4 +21,8 @@
   <ItemGroup>
     <PackageVersion Include="CsCheck" Version="5.0.2" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageVersion Include="SharpFuzz" Version="2.3.0" />
+  </ItemGroup>
 </Project>
