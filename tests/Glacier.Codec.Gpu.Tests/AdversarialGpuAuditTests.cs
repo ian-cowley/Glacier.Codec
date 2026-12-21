@@ -23,16 +23,20 @@ public sealed class AdversarialGpuAuditTests
     {
         bool cuda = GpuCryptographer.IsCudaAvailable;
         bool d3d12 = GpuCryptographer.IsD3D12Available;
-        Assert.Equal(cuda || d3d12, GpuCryptographer.IsHardwareAccelerated);
+        bool metal = GpuCryptographer.IsMetalAvailable;
+        Assert.Equal(cuda || d3d12 || metal, GpuCryptographer.IsHardwareAccelerated);
 
         if (!cuda)
         {
             Assert.Equal(0, GpuDevice.GetDeviceCount());
             Assert.Throws<PlatformNotSupportedException>(() => GpuDevice.Create(0));
-            byte[] block64 = new byte[64];
-            byte[] out32 = new byte[32];
-            Assert.Throws<PlatformNotSupportedException>(() => GpuCryptographer.Sha256Batch(block64, out32));
-            Assert.Throws<PlatformNotSupportedException>(() => GpuCryptographer.Blake3Batch(block64, out32));
+            if (!metal)
+            {
+                byte[] block64 = new byte[64];
+                byte[] out32 = new byte[32];
+                Assert.Throws<PlatformNotSupportedException>(() => GpuCryptographer.Sha256Batch(block64, out32));
+                Assert.Throws<PlatformNotSupportedException>(() => GpuCryptographer.Blake3Batch(block64, out32));
+            }
         }
 
         if (!GpuCryptographer.IsHardwareAccelerated)

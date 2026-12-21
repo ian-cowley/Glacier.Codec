@@ -1,5 +1,8 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using Glacier.Codec.Gpu.Drivers;
+using Glacier.Codec.Gpu.Engines;
 
 namespace Glacier.Codec.Gpu;
 
@@ -36,10 +39,21 @@ public sealed class GpuDevice : IDisposable
     }
 
     /// <summary>
+    /// Gets whether an Apple Silicon Metal GPU device is available on macOS.
+    /// </summary>
+    public static bool IsMetalAvailable => OperatingSystem.IsMacOS() && IsMetalAvailableCore();
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsMetalAvailableCore() => GpuMetalEngine.IsAvailable;
+
+    /// <summary>
     /// Gets the number of CUDA-capable GPU devices available in the system.
+    /// Returns 0 on macOS without probing <c>nvcuda</c>.
     /// </summary>
     public static int GetDeviceCount()
     {
+        if (OperatingSystem.IsMacOS()) return 0;
         if (!CuDriver.IsAvailable) return 0;
         try
         {
@@ -58,6 +72,8 @@ public sealed class GpuDevice : IDisposable
     /// </summary>
     public static GpuDevice Create(int deviceOrdinal = 0)
     {
+        if (OperatingSystem.IsMacOS())
+            throw new PlatformNotSupportedException("NVIDIA CUDA is not probed on macOS. Use GpuMetalEngine or GpuCryptographer for Apple Silicon Metal acceleration.");
         if (!CuDriver.IsAvailable)
             throw new PlatformNotSupportedException("NVIDIA CUDA driver (nvcuda.dll) is not available.");
 
