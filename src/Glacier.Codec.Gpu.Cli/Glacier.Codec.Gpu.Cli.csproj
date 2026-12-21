@@ -10,7 +10,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>Glacier.Codec.Gpu.Cli</PackageId>
-    <Version>1.2.3</Version>
+    <Version>1.3.0</Version>
+    <PackageReleaseNotes>v1.3.0: Aligned CLI with Glacier.Codec 1.8.0 and Glacier.Codec.Gpu 1.4.0 including Apple Silicon Metal 4 BLAKE3 and SHA-256 GPU hashing support.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>High-performance GPU cryptographic hashing and parallel nonce search CLI worker for Glacier.Codec.</Description>
