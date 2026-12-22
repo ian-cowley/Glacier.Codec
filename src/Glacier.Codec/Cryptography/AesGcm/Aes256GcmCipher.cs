@@ -70,7 +70,9 @@ public sealed class Aes256GcmCipher : IAeadCipher
         using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
         using SecureMemoryLease hTableLease = hTable.AcquireLease();
 
-        if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+        if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 &&
+            ((CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq) ||
+             (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTableLease.ReadOnlySpan.Length >= 128)))
         {
             AesGcmParallelEngine.EncryptParallel(
                 expandedKeysLease.ReadOnlySpan,
@@ -117,7 +119,9 @@ public sealed class Aes256GcmCipher : IAeadCipher
         using SecureMemoryLease expandedKeysLease = expandedKeys.AcquireLease();
         using SecureMemoryLease hTableLease = hTable.AcquireLease();
 
-        if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+        if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 &&
+            ((CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq) ||
+             (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTableLease.ReadOnlySpan.Length >= 128)))
         {
             return AesGcmParallelEngine.DecryptParallel(
                 expandedKeysLease.ReadOnlySpan,
@@ -164,7 +168,9 @@ public sealed class Aes256GcmCipher : IAeadCipher
             AesGcmKernel.ExpandKey(key, expandedKeys);
             AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
 
-            if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            if (plaintext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 &&
+                ((CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq) ||
+                 (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTable.Length >= 128)))
             {
                 AesGcmParallelEngine.EncryptParallel(expandedKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
                 return;
@@ -204,7 +210,9 @@ public sealed class Aes256GcmCipher : IAeadCipher
             AesGcmKernel.ExpandKey(key, expandedKeys);
             AesGcmKernel.PrecomputeHTable(expandedKeys, hTable);
 
-            if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 && CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq)
+            if (ciphertext.Length >= 8 * 1024 * 1024 && Environment.ProcessorCount > 1 &&
+                ((CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq) ||
+                 (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTable.Length >= 128)))
             {
                 return AesGcmParallelEngine.DecryptParallel(expandedKeys, hTable, nonce, ciphertext, tag, plaintext, associatedData);
             }

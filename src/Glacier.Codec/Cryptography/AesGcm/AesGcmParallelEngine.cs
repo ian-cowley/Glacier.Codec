@@ -24,11 +24,24 @@ internal static unsafe class AesGcmParallelEngine
     private sealed class WorkerSlot
     {
         public readonly AutoResetEvent StartEvent = new(false);
+        public int WorkReady;
+        public int Sleeping;
         public int Claimed;
         public int Completed;
         public int* RemainingPtr;
         public Exception? Error;
         public WorkerState State;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SignalWorker(WorkerSlot slot)
+    {
+        Volatile.Write(ref slot.WorkReady, 1);
+        Thread.MemoryBarrier();
+        if (Volatile.Read(ref slot.Sleeping) != 0)
+        {
+            slot.StartEvent.Set();
+        }
     }
 
     private struct WorkerState
@@ -39,9 +52,10 @@ internal static unsafe class AesGcmParallelEngine
         public int Length;
         public uint StartCounter;
         public byte Nonce0, Nonce1, Nonce2, Nonce3, Nonce4, Nonce5, Nonce6, Nonce7, Nonce8, Nonce9, Nonce10, Nonce11;
-        public Vector128<ulong> H1, H2, H3, H4;
+        public Vector128<ulong> H1, H2, H3, H4, H5, H6, H7, H8;
         public Vector512<ulong> H8to5, H4to1;
         public bool HasV512;
+        public bool IsArm64;
         public ulong InitialYHi;
         public ulong InitialYLo;
         public ulong OutYHi;
@@ -76,6 +90,7 @@ internal static unsafe class AesGcmParallelEngine
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
             s_shutdown = true;
+            Thread.MemoryBarrier();
             for (int i = 0; i < s_workers.Length; i++)
             {
                 s_workers[i]?.StartEvent.Set();
@@ -88,8 +103,26 @@ internal static unsafe class AesGcmParallelEngine
         WorkerSlot slot = s_workers[slotIndex];
         while (!s_shutdown)
         {
-            slot.StartEvent.WaitOne();
+            while (Volatile.Read(ref slot.WorkReady) == 0 && !s_shutdown)
+            {
+                var spin = new SpinWait();
+                for (int i = 0; i < 64 && Volatile.Read(ref slot.WorkReady) == 0 && !s_shutdown; i++)
+                {
+                    spin.SpinOnce(sleep1Threshold: -1);
+                }
+                if (Volatile.Read(ref slot.WorkReady) == 0 && !s_shutdown)
+                {
+                    Volatile.Write(ref slot.Sleeping, 1);
+                    Thread.MemoryBarrier();
+                    if (Volatile.Read(ref slot.WorkReady) == 0 && !s_shutdown)
+                    {
+                        slot.StartEvent.WaitOne();
+                    }
+                    Volatile.Write(ref slot.Sleeping, 0);
+                }
+            }
             if (s_shutdown) break;
+            Volatile.Write(ref slot.WorkReady, 0);
 
             int* remPtr = slot.RemainingPtr;
             try
@@ -204,7 +237,9 @@ internal static unsafe class AesGcmParallelEngine
                 AesGcmKernel.GctrCryptDirect(state.RoundKeys, ctr, state.Input, state.Output, state.Length);
                 ulong yHi = state.InitialYHi, yLo = state.InitialYLo;
                 ReadOnlySpan<byte> cipherSpan = new(state.Output, state.Length);
-                if (state.HasV512)
+                if (state.IsArm64)
+                    AesGcmKernelArm64.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H1, state.H2, state.H3, state.H4, state.H5, state.H6, state.H7, state.H8);
+                else if (state.HasV512)
                     AesGcmKernelPclmul512.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H8to5, state.H4to1, state.H1, state.H2, state.H3, state.H4);
                 else
                     AesGcmKernelPclmul.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H1, state.H2, state.H3, state.H4);
@@ -215,7 +250,9 @@ internal static unsafe class AesGcmParallelEngine
             {
                 ulong yHi = state.InitialYHi, yLo = state.InitialYLo;
                 ReadOnlySpan<byte> cipherSpan = new(state.Input, state.Length);
-                if (state.HasV512)
+                if (state.IsArm64)
+                    AesGcmKernelArm64.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H1, state.H2, state.H3, state.H4, state.H5, state.H6, state.H7, state.H8);
+                else if (state.HasV512)
                     AesGcmKernelPclmul512.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H8to5, state.H4to1, state.H1, state.H2, state.H3, state.H4);
                 else
                     AesGcmKernelPclmul.ProcessBlocks(ref yHi, ref yLo, cipherSpan, state.H1, state.H2, state.H3, state.H4);
@@ -234,7 +271,11 @@ internal static unsafe class AesGcmParallelEngine
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<ulong> PowH(Vector128<ulong> h1, int power)
+    private static Vector128<ulong> MulOne(Vector128<ulong> a, Vector128<ulong> b, bool isArm64)
+        => isArm64 ? AesGcmKernelArm64.MulOne(a, b) : AesGcmKernelPclmul.MulOne(a, b);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> PowH(Vector128<ulong> h1, int power, bool isArm64)
     {
         Vector128<ulong> result = h1;
         power--;
@@ -242,8 +283,8 @@ internal static unsafe class AesGcmParallelEngine
         while (power > 0)
         {
             if ((power & 1) != 0)
-                result = AesGcmKernelPclmul.MulOne(result, baseVal);
-            baseVal = AesGcmKernelPclmul.MulOne(baseVal, baseVal);
+                result = MulOne(result, baseVal, isArm64);
+            baseVal = MulOne(baseVal, baseVal, isArm64);
             power >>= 1;
         }
         return result;
@@ -270,8 +311,12 @@ internal static unsafe class AesGcmParallelEngine
 
             int totalBytes = plaintext.Length;
             int totalBlocks = (totalBytes + 15) / 16;
-            int desiredWorkers = Math.Min(s_workerCount, totalBytes / (2 * 1024 * 1024));
-            if (!CpuCapabilities.IsX86_64 || !CpuCapabilities.HasPclmulqdq || desiredWorkers <= 1)
+            bool isX86 = CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq;
+            bool isArm64 = CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTable.Length >= 128;
+            int minChunkBytes = isArm64 ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+            int maxWorkers = isArm64 ? Math.Min(s_workerCount, 4) : s_workerCount;
+            int desiredWorkers = Math.Min(maxWorkers, totalBytes / minChunkBytes);
+            if ((!isX86 && !isArm64) || desiredWorkers <= 1)
             {
                 AesGcmKernel.Encrypt(roundKeys, hTable, nonce, plaintext, ciphertext, tag, associatedData);
                 return;
@@ -299,21 +344,27 @@ internal static unsafe class AesGcmParallelEngine
             var h2 = AesGcmKernel.LoadPower(hTable.Slice(16, 16));
             var h3 = AesGcmKernel.LoadPower(hTable.Slice(32, 16));
             var h4 = AesGcmKernel.LoadPower(hTable.Slice(48, 16));
-            bool hasV512 = CpuCapabilities.HasVpclmulqdq && AesGcmKernelPclmul512.IsSupported && hTable.Length >= 128;
+            Vector128<ulong> h5 = default, h6 = default, h7 = default, h8 = default;
+            bool hasV512 = isX86 && CpuCapabilities.HasVpclmulqdq && AesGcmKernelPclmul512.IsSupported && hTable.Length >= 128;
             Vector512<ulong> h8to5 = default, h4to1 = default;
-            if (hasV512)
+            if (hasV512 || isArm64)
             {
-                var h5 = AesGcmKernel.LoadPower(hTable.Slice(64, 16));
-                var h6 = AesGcmKernel.LoadPower(hTable.Slice(80, 16));
-                var h7 = AesGcmKernel.LoadPower(hTable.Slice(96, 16));
-                var h8 = AesGcmKernel.LoadPower(hTable.Slice(112, 16));
-                h8to5 = Vector512.Create(Vector256.Create(h8, h7), Vector256.Create(h6, h5));
-                h4to1 = Vector512.Create(Vector256.Create(h4, h3), Vector256.Create(h2, h1));
+                h5 = AesGcmKernel.LoadPower(hTable.Slice(64, 16));
+                h6 = AesGcmKernel.LoadPower(hTable.Slice(80, 16));
+                h7 = AesGcmKernel.LoadPower(hTable.Slice(96, 16));
+                h8 = AesGcmKernel.LoadPower(hTable.Slice(112, 16));
+                if (hasV512)
+                {
+                    h8to5 = Vector512.Create(Vector256.Create(h8, h7), Vector256.Create(h6, h5));
+                    h4to1 = Vector512.Create(Vector256.Create(h4, h3), Vector256.Create(h2, h1));
+                }
             }
 
             if (associatedData.Length > 0)
             {
-                if (hasV512)
+                if (isArm64)
+                    AesGcmKernelArm64.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h1, h2, h3, h4, h5, h6, h7, h8);
+                else if (hasV512)
                     AesGcmKernelPclmul512.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h8to5, h4to1, h1, h2, h3, h4);
                 else
                     AesGcmKernelPclmul.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h1, h2, h3, h4);
@@ -350,8 +401,10 @@ internal static unsafe class AesGcmParallelEngine
                         st.Nonce4 = j0[4]; st.Nonce5 = j0[5]; st.Nonce6 = j0[6]; st.Nonce7 = j0[7];
                         st.Nonce8 = j0[8]; st.Nonce9 = j0[9]; st.Nonce10 = j0[10]; st.Nonce11 = j0[11];
                         st.H1 = h1; st.H2 = h2; st.H3 = h3; st.H4 = h4;
+                        st.H5 = h5; st.H6 = h6; st.H7 = h7; st.H8 = h8;
                         st.H8to5 = h8to5; st.H4to1 = h4to1;
                         st.HasV512 = hasV512;
+                        st.IsArm64 = isArm64;
                         st.InitialYHi = (w == 0) ? yAadHi : 0;
                         st.InitialYLo = (w == 0) ? yAadLo : 0;
                         st.Mode = 1;
@@ -362,7 +415,7 @@ internal static unsafe class AesGcmParallelEngine
                             slot.Error = null;
                             slot.Completed = 0;
                             slot.RemainingPtr = &remaining;
-                            slot.StartEvent.Set();
+                            SignalWorker(slot);
                         }
                     }
 
@@ -372,7 +425,7 @@ internal static unsafe class AesGcmParallelEngine
                     WaitForClaimedWorkers(ref remaining, activeSlots);
 
                     // Combine GHASH results from local + claimed worker slots
-                    Vector128<ulong> hm = PowH(h1, chunkBlocks);
+                    Vector128<ulong> hm = PowH(h1, chunkBlocks, isArm64);
                     yAccum = Vector128.Create(localState.OutYLo, localState.OutYHi);
 
                     for (int w = 1; w < numWorkers; w++)
@@ -380,8 +433,8 @@ internal static unsafe class AesGcmParallelEngine
                         ref WorkerState st = ref s_workers[activeSlots[w - 1]].State;
                         int wLen = st.Length;
                         int wBlocks = (wLen + 15) / 16;
-                        Vector128<ulong> mult = (wBlocks == chunkBlocks) ? hm : PowH(h1, wBlocks);
-                        yAccum = AesGcmKernelPclmul.MulOne(yAccum, mult) ^ Vector128.Create(st.OutYLo, st.OutYHi);
+                        Vector128<ulong> mult = (wBlocks == chunkBlocks) ? hm : PowH(h1, wBlocks, isArm64);
+                        yAccum = MulOne(yAccum, mult, isArm64) ^ Vector128.Create(st.OutYLo, st.OutYHi);
                     }
                 }
                 finally
@@ -401,7 +454,10 @@ internal static unsafe class AesGcmParallelEngine
 
             ulong yHiFin = yAccum.GetElement(1);
             ulong yLoFin = yAccum.GetElement(0);
-            AesGcmKernelPclmul.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
+            if (isArm64)
+                AesGcmKernelArm64.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
+            else
+                AesGcmKernelPclmul.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
 
             BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(0, 8), yHiFin);
             BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(8, 8), yLoFin);
@@ -436,8 +492,12 @@ internal static unsafe class AesGcmParallelEngine
 
             int totalBytes = ciphertext.Length;
             int totalBlocks = (totalBytes + 15) / 16;
-            int desiredWorkers = Math.Min(s_workerCount, totalBytes / (2 * 1024 * 1024));
-            if (!CpuCapabilities.IsX86_64 || !CpuCapabilities.HasPclmulqdq || desiredWorkers <= 1)
+            bool isX86 = CpuCapabilities.IsX86_64 && CpuCapabilities.HasPclmulqdq;
+            bool isArm64 = CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTable.Length >= 128;
+            int minChunkBytes = isArm64 ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+            int maxWorkers = isArm64 ? Math.Min(s_workerCount, 4) : s_workerCount;
+            int desiredWorkers = Math.Min(maxWorkers, totalBytes / minChunkBytes);
+            if ((!isX86 && !isArm64) || desiredWorkers <= 1)
             {
                 return AesGcmKernel.Decrypt(roundKeys, hTable, nonce, ciphertext, expectedTag, plaintext, associatedData);
             }
@@ -463,21 +523,27 @@ internal static unsafe class AesGcmParallelEngine
             var h2 = AesGcmKernel.LoadPower(hTable.Slice(16, 16));
             var h3 = AesGcmKernel.LoadPower(hTable.Slice(32, 16));
             var h4 = AesGcmKernel.LoadPower(hTable.Slice(48, 16));
-            bool hasV512 = CpuCapabilities.HasVpclmulqdq && AesGcmKernelPclmul512.IsSupported && hTable.Length >= 128;
+            Vector128<ulong> h5 = default, h6 = default, h7 = default, h8 = default;
+            bool hasV512 = isX86 && CpuCapabilities.HasVpclmulqdq && AesGcmKernelPclmul512.IsSupported && hTable.Length >= 128;
             Vector512<ulong> h8to5 = default, h4to1 = default;
-            if (hasV512)
+            if (hasV512 || isArm64)
             {
-                var h5 = AesGcmKernel.LoadPower(hTable.Slice(64, 16));
-                var h6 = AesGcmKernel.LoadPower(hTable.Slice(80, 16));
-                var h7 = AesGcmKernel.LoadPower(hTable.Slice(96, 16));
-                var h8 = AesGcmKernel.LoadPower(hTable.Slice(112, 16));
-                h8to5 = Vector512.Create(Vector256.Create(h8, h7), Vector256.Create(h6, h5));
-                h4to1 = Vector512.Create(Vector256.Create(h4, h3), Vector256.Create(h2, h1));
+                h5 = AesGcmKernel.LoadPower(hTable.Slice(64, 16));
+                h6 = AesGcmKernel.LoadPower(hTable.Slice(80, 16));
+                h7 = AesGcmKernel.LoadPower(hTable.Slice(96, 16));
+                h8 = AesGcmKernel.LoadPower(hTable.Slice(112, 16));
+                if (hasV512)
+                {
+                    h8to5 = Vector512.Create(Vector256.Create(h8, h7), Vector256.Create(h6, h5));
+                    h4to1 = Vector512.Create(Vector256.Create(h4, h3), Vector256.Create(h2, h1));
+                }
             }
 
             if (associatedData.Length > 0)
             {
-                if (hasV512)
+                if (isArm64)
+                    AesGcmKernelArm64.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h1, h2, h3, h4, h5, h6, h7, h8);
+                else if (hasV512)
                     AesGcmKernelPclmul512.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h8to5, h4to1, h1, h2, h3, h4);
                 else
                     AesGcmKernelPclmul.ProcessBlocks(ref yAadHi, ref yAadLo, associatedData, h1, h2, h3, h4);
@@ -517,8 +583,10 @@ internal static unsafe class AesGcmParallelEngine
                         st.Nonce4 = j0[4]; st.Nonce5 = j0[5]; st.Nonce6 = j0[6]; st.Nonce7 = j0[7];
                         st.Nonce8 = j0[8]; st.Nonce9 = j0[9]; st.Nonce10 = j0[10]; st.Nonce11 = j0[11];
                         st.H1 = h1; st.H2 = h2; st.H3 = h3; st.H4 = h4;
+                        st.H5 = h5; st.H6 = h6; st.H7 = h7; st.H8 = h8;
                         st.H8to5 = h8to5; st.H4to1 = h4to1;
                         st.HasV512 = hasV512;
+                        st.IsArm64 = isArm64;
                         st.InitialYHi = (w == 0) ? yAadHi : 0;
                         st.InitialYLo = (w == 0) ? yAadLo : 0;
                         st.Mode = 2; // Parallel GHASH only
@@ -529,7 +597,7 @@ internal static unsafe class AesGcmParallelEngine
                             slot.Error = null;
                             slot.Completed = 0;
                             slot.RemainingPtr = &remaining;
-                            slot.StartEvent.Set();
+                            SignalWorker(slot);
                         }
                     }
 
@@ -538,7 +606,7 @@ internal static unsafe class AesGcmParallelEngine
                     WaitForClaimedWorkers(ref remaining, activeSlots);
 
                     // Combine GHASH results from local + claimed worker slots
-                    Vector128<ulong> hm = PowH(h1, chunkBlocks);
+                    Vector128<ulong> hm = PowH(h1, chunkBlocks, isArm64);
                     yAccum = Vector128.Create(localState.OutYLo, localState.OutYHi);
 
                     for (int w = 1; w < numWorkers; w++)
@@ -546,8 +614,8 @@ internal static unsafe class AesGcmParallelEngine
                         ref WorkerState st = ref s_workers[activeSlots[w - 1]].State;
                         int wLen = st.Length;
                         int wBlocks = (wLen + 15) / 16;
-                        Vector128<ulong> mult = (wBlocks == chunkBlocks) ? hm : PowH(h1, wBlocks);
-                        yAccum = AesGcmKernelPclmul.MulOne(yAccum, mult) ^ Vector128.Create(st.OutYLo, st.OutYHi);
+                        Vector128<ulong> mult = (wBlocks == chunkBlocks) ? hm : PowH(h1, wBlocks, isArm64);
+                        yAccum = MulOne(yAccum, mult, isArm64) ^ Vector128.Create(st.OutYLo, st.OutYHi);
                     }
 
                     Span<byte> lenBlock = stackalloc byte[16];
@@ -556,7 +624,10 @@ internal static unsafe class AesGcmParallelEngine
 
                     ulong yHiFin = yAccum.GetElement(1);
                     ulong yLoFin = yAccum.GetElement(0);
-                    AesGcmKernelPclmul.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
+                    if (isArm64)
+                        AesGcmKernelArm64.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
+                    else
+                        AesGcmKernelPclmul.GhashBlock(ref yHiFin, ref yLoFin, lenBlock, h1);
 
                     BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(0, 8), yHiFin);
                     BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(8, 8), yLoFin);
@@ -593,7 +664,7 @@ internal static unsafe class AesGcmParallelEngine
                             slot.Error = null;
                             slot.Completed = 0;
                             slot.RemainingPtr = &remaining;
-                            slot.StartEvent.Set();
+                            SignalWorker(slot);
                         }
                     }
 
