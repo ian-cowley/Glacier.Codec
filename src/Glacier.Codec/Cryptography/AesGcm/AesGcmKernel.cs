@@ -3,8 +3,10 @@ namespace Glacier.Codec.Cryptography.AesGcm;
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
+using System.Threading;
 using Glacier.Codec.Hardware;
 
 /// <summary>
@@ -13,6 +15,101 @@ using Glacier.Codec.Hardware;
 /// </summary>
 internal static unsafe class AesGcmKernel
 {
+    // Bounded 16-slot cache-line-isolated (128 B stride) unmanaged scratch pool for single-core ARM64 stitched Decrypt
+    // (128 B .. 256 KiB). Guarantees 0 B GC heap allocations, zero thread-exit native leaks, and zero unauthenticated
+    // writes to caller plaintext prior to FixedTimeEquals tag verification.
+    private const int DecryptScratchSlotCount = 16;
+    private const int DecryptScratchCacheStrideInts = 32; // 32 * 4B = 128B (Apple Silicon cache line)
+    internal const int DecryptScratchMaxBytes = 256 * 1024;
+
+    private static readonly int[] s_decryptScratchStates = new int[DecryptScratchSlotCount * DecryptScratchCacheStrideInts];
+    private static readonly IntPtr[] s_decryptScratchPtrs = new IntPtr[DecryptScratchSlotCount];
+    private static volatile bool s_scratchShutdown;
+
+    static AesGcmKernel()
+    {
+        AppDomain.CurrentDomain.ProcessExit += static (_, _) =>
+        {
+            s_scratchShutdown = true;
+            Thread.MemoryBarrier();
+            for (int i = 0; i < DecryptScratchSlotCount; i++)
+            {
+                int stateIdx = i * DecryptScratchCacheStrideInts;
+                if (Interlocked.CompareExchange(ref s_decryptScratchStates[stateIdx], 2, 0) == 0)
+                {
+                    IntPtr ptr = s_decryptScratchPtrs[i];
+                    if (ptr != IntPtr.Zero)
+                    {
+                        s_decryptScratchPtrs[i] = IntPtr.Zero;
+                        CryptographicOperations.ZeroMemory(new Span<byte>((void*)ptr, DecryptScratchMaxBytes));
+                        NativeMemory.AlignedFree((void*)ptr);
+                    }
+                }
+            }
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte* TryRentDecryptScratch(out int slotIndex)
+    {
+        if (!s_scratchShutdown)
+        {
+            int start = Environment.CurrentManagedThreadId & (DecryptScratchSlotCount - 1);
+            for (int probe = 0; probe < DecryptScratchSlotCount; probe++)
+            {
+                int idx = (start + probe) & (DecryptScratchSlotCount - 1);
+                int stateIdx = idx * DecryptScratchCacheStrideInts;
+                if (Volatile.Read(ref s_decryptScratchStates[stateIdx]) == 0 &&
+                    Interlocked.CompareExchange(ref s_decryptScratchStates[stateIdx], 1, 0) == 0)
+                {
+                    if (s_scratchShutdown)
+                    {
+                        Volatile.Write(ref s_decryptScratchStates[stateIdx], 2);
+                        break;
+                    }
+
+                    IntPtr ptr = s_decryptScratchPtrs[idx];
+                    if (ptr == IntPtr.Zero)
+                    {
+                        ptr = (IntPtr)NativeMemory.AlignedAlloc(DecryptScratchMaxBytes, 64);
+                        s_decryptScratchPtrs[idx] = ptr;
+                    }
+                    slotIndex = idx;
+                    return (byte*)ptr;
+                }
+            }
+        }
+
+        slotIndex = -1;
+        return null;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReturnDecryptScratch(int slotIndex, byte* scratchPtr, int usedBytes)
+    {
+        if (slotIndex < 0 || scratchPtr == null) return;
+
+        if (usedBytes > 0)
+        {
+            CryptographicOperations.ZeroMemory(new Span<byte>(scratchPtr, usedBytes));
+        }
+
+        int stateIdx = slotIndex * DecryptScratchCacheStrideInts;
+        Volatile.Write(ref s_decryptScratchStates[stateIdx], 0);
+
+        if (s_scratchShutdown &&
+            Interlocked.CompareExchange(ref s_decryptScratchStates[stateIdx], 2, 0) == 0)
+        {
+            IntPtr ptr = s_decryptScratchPtrs[slotIndex];
+            if (ptr != IntPtr.Zero)
+            {
+                s_decryptScratchPtrs[slotIndex] = IntPtr.Zero;
+                CryptographicOperations.ZeroMemory(new Span<byte>((void*)ptr, DecryptScratchMaxBytes));
+                NativeMemory.AlignedFree((void*)ptr);
+            }
+        }
+    }
+
     public static void ExpandKey(ReadOnlySpan<byte> key, Span<byte> roundKeys)
     {
         AesGcmKernelScalar.ExpandKey(key, roundKeys);
@@ -140,7 +237,7 @@ internal static unsafe class AesGcmKernel
             // 2. Encrypt J0 to obtain tag mask
             EncryptSingleBlock(roundKeys, j0, tagMask);
 
-            // 3. GCTR encryption + GHASH (stitched 8-way AES-NI + VPCLMULQDQ when available)
+            // 3. GCTR encryption + GHASH (stitched 8-way AES-NI + VPCLMULQDQ or ARMv8 AES + PMULL when available)
             j0.CopyTo(counter);
             IncrementCounter32(counter);
 
@@ -181,6 +278,74 @@ internal static unsafe class AesGcmKernel
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void EncryptChunkStitchedV512(
+        Vector128<byte>* rkVec,
+        Span<byte> counter,
+        byte* pSrc,
+        byte* pDst,
+        int length,
+        ref ulong yHi,
+        ref ulong yLo,
+        Vector512<ulong> h8to5,
+        Vector512<ulong> h4to1,
+        Vector128<ulong> h1,
+        Vector128<ulong> h2,
+        Vector128<ulong> h3,
+        Vector128<ulong> h4)
+    {
+        int offset = 0;
+        uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
+        Vector128<uint> baseU32 = Vector128.LoadUnsafe(ref counter[0]).AsUInt32();
+
+        while (offset + 128 <= length)
+        {
+            Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
+            Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
+            Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
+            Vector128<byte> b3 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 3)).AsByte();
+            Vector128<byte> b4 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 4)).AsByte();
+            Vector128<byte> b5 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 5)).AsByte();
+            Vector128<byte> b6 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 6)).AsByte();
+            Vector128<byte> b7 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 7)).AsByte();
+
+            AesGcmKernelAesNi.Encrypt8Blocks(rkVec, ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7);
+
+            Vector128<byte> ct0 = Vector128.Load(pSrc + offset + 0)   ^ b0;
+            Vector128<byte> ct1 = Vector128.Load(pSrc + offset + 16)  ^ b1;
+            Vector128<byte> ct2 = Vector128.Load(pSrc + offset + 32)  ^ b2;
+            Vector128<byte> ct3 = Vector128.Load(pSrc + offset + 48)  ^ b3;
+            Vector128<byte> ct4 = Vector128.Load(pSrc + offset + 64)  ^ b4;
+            Vector128<byte> ct5 = Vector128.Load(pSrc + offset + 80)  ^ b5;
+            Vector128<byte> ct6 = Vector128.Load(pSrc + offset + 96)  ^ b6;
+            Vector128<byte> ct7 = Vector128.Load(pSrc + offset + 112) ^ b7;
+
+            ct0.Store(pDst + offset + 0);
+            ct1.Store(pDst + offset + 16);
+            ct2.Store(pDst + offset + 32);
+            ct3.Store(pDst + offset + 48);
+            ct4.Store(pDst + offset + 64);
+            ct5.Store(pDst + offset + 80);
+            ct6.Store(pDst + offset + 96);
+            ct7.Store(pDst + offset + 112);
+
+            Vector512<byte> rawA = Vector512.Create(Vector256.Create(ct0, ct1), Vector256.Create(ct2, ct3));
+            Vector512<byte> rawB = Vector512.Create(Vector256.Create(ct4, ct5), Vector256.Create(ct6, ct7));
+            AesGcmKernelPclmul512.Ghash8BlocksFromVectors(ref yHi, ref yLo, rawA, rawB, h8to5, h4to1);
+
+            c0 += 8;
+            offset += 128;
+        }
+
+        BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0);
+
+        if (offset < length)
+        {
+            GctrCryptDirect(rkVec, counter, pSrc + offset, pDst + offset, length - offset);
+            AesGcmKernelPclmul512.ProcessBlocks(ref yHi, ref yLo, new ReadOnlySpan<byte>(pDst + offset, length - offset), h8to5, h4to1, h1, h2, h3, h4);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void EncryptStitchedV512(
         ReadOnlySpan<byte> roundKeys,
         ReadOnlySpan<byte> hTable,
@@ -210,66 +375,24 @@ internal static unsafe class AesGcmKernel
             AesGcmKernelPclmul512.ProcessBlocks(ref yHi, ref yLo, associatedData, h8to5, h4to1, h1, h2, h3, h4);
         }
 
-        int offset = 0;
-        int length = plaintext.Length;
         fixed (byte* rkPtr = roundKeys, pSrc = plaintext, pDst = ciphertext)
         {
-            Vector128<byte>* rkVec = (Vector128<byte>*)rkPtr;
-            uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
-            Vector128<uint> baseU32 = Vector128.LoadUnsafe(ref counter[0]).AsUInt32();
-
-            while (offset + 128 <= length)
-            {
-                Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
-                Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
-                Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
-                Vector128<byte> b3 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 3)).AsByte();
-                Vector128<byte> b4 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 4)).AsByte();
-                Vector128<byte> b5 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 5)).AsByte();
-                Vector128<byte> b6 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 6)).AsByte();
-                Vector128<byte> b7 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 7)).AsByte();
-
-                AesGcmKernelAesNi.Encrypt8Blocks(rkVec, ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7);
-
-                Vector128<byte> ct0 = Vector128.Load(pSrc + offset + 0)   ^ b0;
-                Vector128<byte> ct1 = Vector128.Load(pSrc + offset + 16)  ^ b1;
-                Vector128<byte> ct2 = Vector128.Load(pSrc + offset + 32)  ^ b2;
-                Vector128<byte> ct3 = Vector128.Load(pSrc + offset + 48)  ^ b3;
-                Vector128<byte> ct4 = Vector128.Load(pSrc + offset + 64)  ^ b4;
-                Vector128<byte> ct5 = Vector128.Load(pSrc + offset + 80)  ^ b5;
-                Vector128<byte> ct6 = Vector128.Load(pSrc + offset + 96)  ^ b6;
-                Vector128<byte> ct7 = Vector128.Load(pSrc + offset + 112) ^ b7;
-
-                ct0.Store(pDst + offset + 0);
-                ct1.Store(pDst + offset + 16);
-                ct2.Store(pDst + offset + 32);
-                ct3.Store(pDst + offset + 48);
-                ct4.Store(pDst + offset + 64);
-                ct5.Store(pDst + offset + 80);
-                ct6.Store(pDst + offset + 96);
-                ct7.Store(pDst + offset + 112);
-
-                Vector512<byte> rawA = Vector512.Create(Vector256.Create(ct0, ct1), Vector256.Create(ct2, ct3));
-                Vector512<byte> rawB = Vector512.Create(Vector256.Create(ct4, ct5), Vector256.Create(ct6, ct7));
-                AesGcmKernelPclmul512.Ghash8BlocksFromVectors(ref yHi, ref yLo, rawA, rawB, h8to5, h4to1);
-
-                c0 += 8;
-                offset += 128;
-            }
-
-            BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0);
-
-            if (offset < length)
-            {
-                GctrCryptDirect(rkVec, counter, pSrc + offset, pDst + offset, length - offset);
-                AesGcmKernelPclmul512.ProcessBlocks(ref yHi, ref yLo, ciphertext.Slice(offset, length - offset), h8to5, h4to1, h1, h2, h3, h4);
-            }
+            EncryptChunkStitchedV512(
+                (Vector128<byte>*)rkPtr, counter, pSrc, pDst, plaintext.Length,
+                ref yHi, ref yLo, h8to5, h4to1, h1, h2, h3, h4);
         }
 
         Span<byte> lenBlock = stackalloc byte[16];
-        BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)associatedData.Length * 8UL);
-        BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)plaintext.Length * 8UL);
-        AesGcmKernelPclmul.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+        try
+        {
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)associatedData.Length * 8UL);
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)plaintext.Length * 8UL);
+            AesGcmKernelPclmul.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(lenBlock);
+        }
 
         ulong maskHi = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(0, 8));
         ulong maskLo = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(8, 8));
@@ -305,67 +428,24 @@ internal static unsafe class AesGcmKernel
             AesGcmKernelArm64.ProcessBlocks(ref yHi, ref yLo, associatedData, h1, h2, h3, h4, h5, h6, h7, h8);
         }
 
-        int offset = 0;
-        int length = plaintext.Length;
         fixed (byte* rkPtr = roundKeys, pSrc = plaintext, pDst = ciphertext)
         {
-            Vector128<byte>* rkVec = (Vector128<byte>*)rkPtr;
-            uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
-            Vector128<uint> baseU32 = Vector128.LoadUnsafe(ref counter[0]).AsUInt32();
-
-            while (offset + 128 <= length)
-            {
-                Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
-                Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
-                Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
-                Vector128<byte> b3 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 3)).AsByte();
-                Vector128<byte> b4 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 4)).AsByte();
-                Vector128<byte> b5 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 5)).AsByte();
-                Vector128<byte> b6 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 6)).AsByte();
-                Vector128<byte> b7 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 7)).AsByte();
-
-                AesGcmKernelArm64.Encrypt8Blocks(rkVec, ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7);
-
-                Vector128<byte> ct0 = Vector128.Load(pSrc + offset + 0)   ^ b0;
-                Vector128<byte> ct1 = Vector128.Load(pSrc + offset + 16)  ^ b1;
-                Vector128<byte> ct2 = Vector128.Load(pSrc + offset + 32)  ^ b2;
-                Vector128<byte> ct3 = Vector128.Load(pSrc + offset + 48)  ^ b3;
-                Vector128<byte> ct4 = Vector128.Load(pSrc + offset + 64)  ^ b4;
-                Vector128<byte> ct5 = Vector128.Load(pSrc + offset + 80)  ^ b5;
-                Vector128<byte> ct6 = Vector128.Load(pSrc + offset + 96)  ^ b6;
-                Vector128<byte> ct7 = Vector128.Load(pSrc + offset + 112) ^ b7;
-
-                ct0.Store(pDst + offset + 0);
-                ct1.Store(pDst + offset + 16);
-                ct2.Store(pDst + offset + 32);
-                ct3.Store(pDst + offset + 48);
-                ct4.Store(pDst + offset + 64);
-                ct5.Store(pDst + offset + 80);
-                ct6.Store(pDst + offset + 96);
-                ct7.Store(pDst + offset + 112);
-
-                AesGcmKernelArm64.Ghash8BlocksFromVectors(
-                    ref yHi, ref yLo,
-                    ct0, ct1, ct2, ct3, ct4, ct5, ct6, ct7,
-                    h1, h2, h3, h4, h5, h6, h7, h8);
-
-                c0 += 8;
-                offset += 128;
-            }
-
-            BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0);
-
-            if (offset < length)
-            {
-                GctrCryptDirect(rkVec, counter, pSrc + offset, pDst + offset, length - offset);
-                AesGcmKernelArm64.ProcessBlocks(ref yHi, ref yLo, ciphertext.Slice(offset, length - offset), h1, h2, h3, h4, h5, h6, h7, h8);
-            }
+            AesGcmKernelArm64.EncryptChunkStitched(
+                (Vector128<byte>*)rkPtr, counter, pSrc, pDst, plaintext.Length,
+                ref yHi, ref yLo, h1, h2, h3, h4, h5, h6, h7, h8);
         }
 
         Span<byte> lenBlock = stackalloc byte[16];
-        BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)associatedData.Length * 8UL);
-        BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)plaintext.Length * 8UL);
-        AesGcmKernelArm64.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+        try
+        {
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)associatedData.Length * 8UL);
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)plaintext.Length * 8UL);
+            AesGcmKernelArm64.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(lenBlock);
+        }
 
         ulong maskHi = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(0, 8));
         ulong maskLo = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(8, 8));
@@ -394,6 +474,33 @@ internal static unsafe class AesGcmKernel
             // 2. Encrypt J0 to obtain tag mask
             EncryptSingleBlock(roundKeys, j0, tagMask);
 
+            // Fast single-core ARM64 stitched path using isolated unmanaged scratch memory:
+            // caller plaintext is NEVER touched until FixedTimeEquals tag check succeeds, and scratch is wiped in finally.
+            if (ciphertext.Length >= 128 &&
+                ciphertext.Length <= DecryptScratchMaxBytes &&
+                CpuCapabilities.IsArm64 &&
+                CpuCapabilities.HasArm64Aes &&
+                CpuCapabilities.HasArm64AdvSimd &&
+                hTable.Length >= 128)
+            {
+                byte* scratchPtr = TryRentDecryptScratch(out int scratchSlot);
+                if (scratchPtr != null)
+                {
+                    try
+                    {
+                        j0.CopyTo(counter);
+                        IncrementCounter32(counter);
+                        return DecryptStitchedArm64WithScratch(
+                            roundKeys, hTable, counter, associatedData, ciphertext,
+                            expectedTag, tagMask, computedTag, scratchPtr, plaintext);
+                    }
+                    finally
+                    {
+                        ReturnDecryptScratch(scratchSlot, scratchPtr, ciphertext.Length);
+                    }
+                }
+            }
+
             // 3. Compute GHASH over AAD and Ciphertext to verify tag
             ComputeGhash(hTable, associatedData, ciphertext, tagMask, computedTag);
 
@@ -419,6 +526,74 @@ internal static unsafe class AesGcmKernel
             CryptographicOperations.ZeroMemory(computedTag);
             CryptographicOperations.ZeroMemory(counter);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool DecryptStitchedArm64WithScratch(
+        ReadOnlySpan<byte> roundKeys,
+        ReadOnlySpan<byte> hTable,
+        Span<byte> counter,
+        ReadOnlySpan<byte> associatedData,
+        ReadOnlySpan<byte> ciphertext,
+        ReadOnlySpan<byte> expectedTag,
+        ReadOnlySpan<byte> tagMask,
+        Span<byte> computedTag,
+        byte* scratchPtr,
+        Span<byte> plaintext)
+    {
+        ulong hHi = BinaryPrimitives.ReadUInt64BigEndian(hTable.Slice(0, 8));
+        ulong hLo = BinaryPrimitives.ReadUInt64BigEndian(hTable.Slice(8, 8));
+        var h1 = Vector128.Create(hLo, hHi);
+        var h2 = LoadPower(hTable.Slice(16, 16));
+        var h3 = LoadPower(hTable.Slice(32, 16));
+        var h4 = LoadPower(hTable.Slice(48, 16));
+        var h5 = LoadPower(hTable.Slice(64, 16));
+        var h6 = LoadPower(hTable.Slice(80, 16));
+        var h7 = LoadPower(hTable.Slice(96, 16));
+        var h8 = LoadPower(hTable.Slice(112, 16));
+
+        ulong yHi = 0, yLo = 0;
+        if (associatedData.Length > 0)
+        {
+            AesGcmKernelArm64.ProcessBlocks(ref yHi, ref yLo, associatedData, h1, h2, h3, h4, h5, h6, h7, h8);
+        }
+
+        int len = ciphertext.Length;
+        fixed (byte* rkPtr = roundKeys, pCipher = ciphertext)
+        {
+            AesGcmKernelArm64.DecryptChunkStitchedToScratch(
+                (Vector128<byte>*)rkPtr, counter, pCipher, scratchPtr, len,
+                ref yHi, ref yLo, h1, h2, h3, h4, h5, h6, h7, h8);
+        }
+
+        Span<byte> lenBlock = stackalloc byte[16];
+        try
+        {
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)associatedData.Length * 8UL);
+            BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)len * 8UL);
+            AesGcmKernelArm64.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(lenBlock);
+        }
+
+        ulong maskHi = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(0, 8));
+        ulong maskLo = BinaryPrimitives.ReadUInt64BigEndian(tagMask.Slice(8, 8));
+        BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(0, 8), yHi ^ maskHi);
+        BinaryPrimitives.WriteUInt64BigEndian(computedTag.Slice(8, 8), yLo ^ maskLo);
+
+        if (!CryptographicOperations.FixedTimeEquals(computedTag, expectedTag.Slice(0, 16)))
+        {
+            CryptographicOperations.ZeroMemory(plaintext.Slice(0, len));
+            return false;
+        }
+
+        fixed (byte* pPlain = plaintext)
+        {
+            Buffer.MemoryCopy(scratchPtr, pPlain, len, len);
+        }
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -465,16 +640,22 @@ internal static unsafe class AesGcmKernel
         byte* pDst,
         int length)
     {
+        if (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes)
+        {
+            AesGcmKernelArm64.GctrCryptDirect(rkVec, counter, pSrc, pDst, length);
+            return;
+        }
+
         int offset = 0;
 
         if (CpuCapabilities.IsX86_64 && (CpuCapabilities.HasVectorAes || CpuCapabilities.HasAesNi))
         {
             Vector128<uint> baseU32 = Vector128.LoadUnsafe(ref counter[0]).AsUInt32();
+            uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
 
             // 8-way pipelined execution (128 bytes per iteration, fits in XMM registers without spills)
             while (offset + 128 <= length)
             {
-                uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
                 Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
                 Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
                 Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
@@ -495,14 +676,13 @@ internal static unsafe class AesGcmKernel
                 (Vector128.Load(pSrc + offset + 96)  ^ b6).Store(pDst + offset + 96);
                 (Vector128.Load(pSrc + offset + 112) ^ b7).Store(pDst + offset + 112);
 
-                BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0 + 8);
+                c0 += 8;
                 offset += 128;
             }
 
             // 4-way pipelined execution (64 bytes per iteration)
-            while (offset + 64 <= length)
+            if (offset + 64 <= length)
             {
-                uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
                 Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
                 Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
                 Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
@@ -515,61 +695,11 @@ internal static unsafe class AesGcmKernel
                 (Vector128.Load(pSrc + offset + 32) ^ b2).Store(pDst + offset + 32);
                 (Vector128.Load(pSrc + offset + 48) ^ b3).Store(pDst + offset + 48);
 
-                BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0 + 4);
+                c0 += 4;
                 offset += 64;
             }
-        }
-        else if (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes)
-        {
-            Vector128<uint> baseU32 = Vector128.LoadUnsafe(ref counter[0]).AsUInt32();
 
-            // 8-way round-interleaved ARMv8 hardware AES execution (128 bytes per iteration)
-            while (offset + 128 <= length)
-            {
-                uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
-                Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
-                Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
-                Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
-                Vector128<byte> b3 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 3)).AsByte();
-                Vector128<byte> b4 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 4)).AsByte();
-                Vector128<byte> b5 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 5)).AsByte();
-                Vector128<byte> b6 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 6)).AsByte();
-                Vector128<byte> b7 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 7)).AsByte();
-
-                AesGcmKernelArm64.Encrypt8Blocks(rkVec, ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7);
-
-                (Vector128.Load(pSrc + offset + 0)   ^ b0).Store(pDst + offset + 0);
-                (Vector128.Load(pSrc + offset + 16)  ^ b1).Store(pDst + offset + 16);
-                (Vector128.Load(pSrc + offset + 32)  ^ b2).Store(pDst + offset + 32);
-                (Vector128.Load(pSrc + offset + 48)  ^ b3).Store(pDst + offset + 48);
-                (Vector128.Load(pSrc + offset + 64)  ^ b4).Store(pDst + offset + 64);
-                (Vector128.Load(pSrc + offset + 80)  ^ b5).Store(pDst + offset + 80);
-                (Vector128.Load(pSrc + offset + 96)  ^ b6).Store(pDst + offset + 96);
-                (Vector128.Load(pSrc + offset + 112) ^ b7).Store(pDst + offset + 112);
-
-                BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0 + 8);
-                offset += 128;
-            }
-
-            // 4-way round-interleaved ARMv8 hardware AES execution (64 bytes per iteration)
-            while (offset + 64 <= length)
-            {
-                uint c0 = BinaryPrimitives.ReadUInt32BigEndian(counter.Slice(12, 4));
-                Vector128<byte> b0 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 0)).AsByte();
-                Vector128<byte> b1 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 1)).AsByte();
-                Vector128<byte> b2 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 2)).AsByte();
-                Vector128<byte> b3 = baseU32.WithElement(3, BinaryPrimitives.ReverseEndianness(c0 + 3)).AsByte();
-
-                AesGcmKernelArm64.Encrypt4Blocks(rkVec, ref b0, ref b1, ref b2, ref b3);
-
-                (Vector128.Load(pSrc + offset + 0)  ^ b0).Store(pDst + offset + 0);
-                (Vector128.Load(pSrc + offset + 16) ^ b1).Store(pDst + offset + 16);
-                (Vector128.Load(pSrc + offset + 32) ^ b2).Store(pDst + offset + 32);
-                (Vector128.Load(pSrc + offset + 48) ^ b3).Store(pDst + offset + 48);
-
-                BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0 + 4);
-                offset += 64;
-            }
+            BinaryPrimitives.WriteUInt32BigEndian(counter.Slice(12, 4), c0);
         }
 
         // Single block loop & partial tail
@@ -581,11 +711,6 @@ internal static unsafe class AesGcmKernel
                 if (CpuCapabilities.IsX86_64 && CpuCapabilities.HasAesNi)
                 {
                     Vector128<byte> b = AesGcmKernelAesNi.EncryptBlock(rkVec, Vector128.Create(counter));
-                    b.CopyTo(keystream);
-                }
-                else if (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes)
-                {
-                    Vector128<byte> b = AesGcmKernelArm64.EncryptBlock(rkVec, Vector128.Create(counter));
                     b.CopyTo(keystream);
                 }
                 else
@@ -653,6 +778,7 @@ internal static unsafe class AesGcmKernel
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)aad.Length * 8UL);
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)ciphertext.Length * 8UL);
             AesGcmKernelPclmul.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+            CryptographicOperations.ZeroMemory(lenBlock);
         }
         else if (CpuCapabilities.IsArm64 && CpuCapabilities.HasArm64Aes && CpuCapabilities.HasArm64AdvSimd && hTable.Length >= 128)
         {
@@ -674,6 +800,7 @@ internal static unsafe class AesGcmKernel
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)aad.Length * 8UL);
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)ciphertext.Length * 8UL);
             AesGcmKernelArm64.GhashBlock(ref yHi, ref yLo, lenBlock, h1);
+            CryptographicOperations.ZeroMemory(lenBlock);
         }
         else
         {
@@ -689,6 +816,7 @@ internal static unsafe class AesGcmKernel
                 Span<byte> partialAad = stackalloc byte[16];
                 aad.Slice(aadOffset).CopyTo(partialAad);
                 AesGcmKernelScalar.GhashBlock(ref yHi, ref yLo, partialAad, hHi, hLo);
+                CryptographicOperations.ZeroMemory(partialAad);
             }
 
             // 2. Process Ciphertext
@@ -703,6 +831,7 @@ internal static unsafe class AesGcmKernel
                 Span<byte> partialCt = stackalloc byte[16];
                 ciphertext.Slice(ctOffset).CopyTo(partialCt);
                 AesGcmKernelScalar.GhashBlock(ref yHi, ref yLo, partialCt, hHi, hLo);
+                CryptographicOperations.ZeroMemory(partialCt);
             }
 
             // 3. Process Length Block (64-bit len(AAD) in bits || 64-bit len(Ciphertext) in bits)
@@ -710,6 +839,7 @@ internal static unsafe class AesGcmKernel
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(0, 8), (ulong)aad.Length * 8UL);
             BinaryPrimitives.WriteUInt64BigEndian(lenBlock.Slice(8, 8), (ulong)ciphertext.Length * 8UL);
             AesGcmKernelScalar.GhashBlock(ref yHi, ref yLo, lenBlock, hHi, hLo);
+            CryptographicOperations.ZeroMemory(lenBlock);
         }
 
         // 4. Tag = GHASH ^ TagMask
