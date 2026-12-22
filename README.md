@@ -67,7 +67,7 @@ int written = Lz4Codec.Compress(plaintext, compressed);
 - [User Manual](docs/manual.md) — API reference for AEAD, PQC KEMs/signatures, `GlacierEnvelope`, compression streams, and GPU CLI
 - [Architecture](docs/architecture.md) — Capability tiering, `UnmanagedSlabPool` lifecycle, side-channel invariants, and shader offload
 - [GlacierEnvelope Specification](docs/envelope-spec.md) & [PQC Signatures Spec](docs/pqc-signatures-spec.md) — Wire format and trailer details
-- [Benchmarks](docs/benchmarks.md) — Full 4-host CPU/GPU telemetry and commands · [PQC Examples](examples/Glacier.Codec.PqcExamples/Program.cs) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+- [Benchmarks](docs/benchmarks.md) — Full 5-host CPU/GPU telemetry and commands · [PQC Examples](examples/Glacier.Codec.PqcExamples/Program.cs) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Part of the Glacier Ecosystem
 
