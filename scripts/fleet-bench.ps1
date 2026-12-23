@@ -4,16 +4,17 @@
 .DESCRIPTION
     Packages Glacier.Codec (excluding bin/obj/.git) and dispatches builds, tests, and
     DirectBenchmarkRunner (--direct --strict --json) + Glacier.Codec.Gpu.Cli bench across
-    non-production fleet targets: local, beast (PC@192.168.1.108), minisforum64
-    (spuri@192.168.1.101), and fedora200 (ian@192.168.1.200).
-    NEVER targets non-allowlisted or production hosts; enforces strict target allowlist (local, beast, minisforum64, fedora200).
+    non-production fleet targets: local, beast, minisforum64, and fedora200
+    (SSH targets loaded from gitignored scripts/fleet.local.json; see scripts/fleet.example.json).
+    NEVER targets non-allowlisted or production hosts; enforces strict target allowlist.
 #>
 [CmdletBinding()]
 param(
     [string[]]$Targets = @('local', 'beast', 'minisforum64', 'fedora200'),
     [switch]$RunTests,
     [switch]$QuickBench,
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    [string]$FleetConfig = $env:GLACIER_CODEC_FLEET_CONFIG
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,17 +24,32 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-$allowedTargets = @('local', 'beast', 'minisforum64', 'fedora200')
+$fleetCfgPath = if (-not [string]::IsNullOrWhiteSpace($FleetConfig)) {
+    $FleetConfig
+} elseif (Test-Path (Join-Path $PSScriptRoot 'fleet.local.json')) {
+    Join-Path $PSScriptRoot 'fleet.local.json'
+} else {
+    Join-Path $HOME '.glacier\codec_fleet.local.json'
+}
+
+$fleetMap = @{}
+if (Test-Path $fleetCfgPath) {
+    $fleetObj = Get-Content $fleetCfgPath -Raw | ConvertFrom-Json
+    foreach ($prop in $fleetObj.PSObject.Properties) {
+        $fleetMap[$prop.Name] = @{ Ssh = [string]$prop.Value.Ssh; Os = [string]$prop.Value.Os }
+    }
+}
+
 $forbiddenHosts = if ([string]::IsNullOrWhiteSpace($env:GLACIER_FORBIDDEN_HOSTS)) {
     @()
 } else {
     $env:GLACIER_FORBIDDEN_HOSTS -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 }
-$fleetMap = @{
-    'beast'        = @{ Ssh = 'PC@192.168.1.108';    Os = 'windows' }
-    'minisforum64' = @{ Ssh = 'spuri@192.168.1.101'; Os = 'windows' }
-    'fedora200'    = @{ Ssh = 'ian@192.168.1.200';   Os = 'linux' }
+$needRemoteCheck = @($Targets | Where-Object { $_ -ne 'local' })
+if ($needRemoteCheck.Count -gt 0 -and $fleetMap.Count -eq 0) {
+    throw "No remote fleet targets loaded from '$fleetCfgPath'. Copy scripts/fleet.example.json to scripts/fleet.local.json (gitignored), pass -FleetConfig, or pass -Targets local."
 }
+$allowedTargets = @('local') + @($fleetMap.Keys)
 
 foreach ($t in $Targets) {
     foreach ($bad in $forbiddenHosts) {
