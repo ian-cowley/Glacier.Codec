@@ -1,0 +1,5 @@
+{
+  "beast": { "Ssh": "user@beast.example", "Os": "windows" },
+  "minisforum64": { "Ssh": "user@minisforum64.example", "Os": "windows" },
+  "fedora200": { "Ssh": "user@fedora200.example", "Os": "linux" }
+}

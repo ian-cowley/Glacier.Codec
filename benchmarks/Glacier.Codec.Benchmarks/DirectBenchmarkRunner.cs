@@ -728,7 +728,7 @@ public static class DirectBenchmarkRunner
     {
         const int size1Mb = 1048576;
         byte[] compressible1Mb = new byte[size1Mb];
-        string sample = "2026-10-24T12:00:00.000Z [INFO] Host=192.168.1.111 Service=Glacier.Codec RequestId=7f8b2c4e-1234 Status=200 Latency=1.42ms\n";
+        string sample = "2026-10-24T12:00:00.000Z [INFO] Host=192.0.2.111 Service=Glacier.Codec RequestId=7f8b2c4e-1234 Status=200 Latency=1.42ms\n";
         byte[] sampleBytes = Encoding.UTF8.GetBytes(sample);
         for (int i = 0; i < size1Mb; i += sampleBytes.Length)
         {
