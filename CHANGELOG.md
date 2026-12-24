@@ -2,6 +2,16 @@
 
 All notable changes to `Glacier.Codec` and `Glacier.Codec.Gpu` are documented here.
 
+## v1.8.0 (2026-12-21)
+
+- **Package Versions:** `Glacier.Codec` `1.8.0`, `Glacier.Codec.Gpu` `1.4.0`, `Glacier.Codec.Gpu.Cli` `1.3.0`.
+- **Zero-Dependency Apple Silicon Metal 4 Backend (`Glacier.Codec.Gpu`):** Added `MetalNative.cs` and `GpuMetalEngine.cs` for BLAKE3 and SHA-256 GPU hashing, wired into `GpuCryptographer.cs` and `GpuDevice.cs`, with `MetalCodecGpuTests.cs` (Native AOT and trim compliant).
+- **Testing & Fuzzing Since `v1.7.0`:** Added SharpFuzz harnesses (`fuzz/Glacier.Codec.Fuzz/`, LZ4/Zstd seeds, `.github/workflows/fuzz.yml`), Stryker.NET Tier-0 mutation testing (`stryker-config.json`, `.github/workflows/mutation-testing.yml`, `MutationHardeningTests.cs`), and CsCheck SIMD/NTT/AEAD/codec property suites.
+- **Verified Apple M6 Benchmarks** (`MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, `DOTNET_GCHeapHardLimit=0x200000000`):
+  - `blake3_batch_metal` (`262144 x 64B`, `16 MiB`): `348.23 MH/s` (`22.29 GB/s`, median `0.7528 ms`).
+  - `sha256_batch_metal` (`262144 x 64B`, `16 MiB`): `258.63 MH/s` (`16.55 GB/s`, median `1.0136 ms`).
+  - `aes_256_gcm_encrypt` / `aes_256_gcm_decrypt` (`16 MiB`, `Aes.Arm64=True`): `152.07 MB/s` (median `105.2120 ms`) / `152.19 MB/s` (median `105.1347 ms`). ARM64 AES block acceleration is active; GHASH currently falls back to scalar outside x86-64 `PCLMULQDQ` (ARM64 `PMULL` GHASH is not yet implemented).
+
 ## v1.7.0 (2026-12-09)
 
 Added carry-safe 56-bit arithmetic range coding and adaptive entropy models for neural and archival compression (`Glacier.Codec.Compression.Entropy`).
