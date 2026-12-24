@@ -34,7 +34,7 @@ public class CompressionThroughputBenchmarks : IDisposable
         _incompressible = new byte[PayloadSize];
         _decompressed = new byte[PayloadSize];
 
-        string samplePattern = "2026-10-24T12:00:00.000Z [INFO] Host=192.168.1.111 Service=Glacier.Codec RequestId=7f8b2c4e-1234 Status=200 Latency=1.42ms\n";
+        string samplePattern = "2026-10-24T12:00:00.000Z [INFO] Host=192.0.2.111 Service=Glacier.Codec RequestId=7f8b2c4e-1234 Status=200 Latency=1.42ms\n";
         byte[] patternBytes = Encoding.UTF8.GetBytes(samplePattern);
         for (int i = 0; i < PayloadSize; i += patternBytes.Length)
         {

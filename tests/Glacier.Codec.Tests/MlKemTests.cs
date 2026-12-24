@@ -53,8 +53,14 @@ public class MlKemTests
 
         byte[] ourSha3 = new byte[64];
         KeccakSponge.Sha3_512(input, ourSha3);
-        byte[] bclSha3 = SHA3_512.HashData(input);
-        Assert.Equal(Convert.ToHexString(bclSha3), Convert.ToHexString(ourSha3));
+        Assert.Equal(
+            "7F7260BD11214AA989537BA7E84862C744E30191A79D6FFE4C879C93BB88DAADC8192754DE4FE1FE6A1400700E1D56AD01F4727BAD9481B65F48B79D0D098277",
+            Convert.ToHexString(ourSha3));
+        if (SHA3_512.IsSupported)
+        {
+            byte[] bclSha3 = SHA3_512.HashData(input);
+            Assert.Equal(Convert.ToHexString(bclSha3), Convert.ToHexString(ourSha3));
+        }
     }
 
     [Fact]

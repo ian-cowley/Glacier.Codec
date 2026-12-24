@@ -65,3 +65,5 @@ fuzz-corpus/
 fuzz-artifacts/
 .tools/
 StrykerOutput/
+fleet.local.json
+scripts/fleet.local.json

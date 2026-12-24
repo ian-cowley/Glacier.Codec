@@ -251,6 +251,113 @@ public class TrackATier0AdversarialTests
         Assert.All(outBuf, b => Assert.Equal(0, b));
     }
 
+    [Theory]
+    [InlineData(4096 + 11, 23)]             // Single-core scratch-isolated stitched decrypt (< 256 KiB)
+    [InlineData(65536 + 7, 0)]              // Single-core 64 KiB + odd tail
+    [InlineData(262144 + 19, 37)]           // ARM64 static parallel threshold (256 KiB + odd tail)
+    [InlineData(1048576 + 13, 53)]          // 1 MiB + odd tail parallel static chunks
+    [InlineData(4 * 1024 * 1024 + 29, 17)]  // >= 4 MiB ARM64 dynamic 64 KiB work-stealing tiles
+    public void AesGcm_AllRegimes_BclParity_InPlace_TamperIsolation_And_ZeroSteadyStateAllocs(int payloadBytes, int aadBytes)
+    {
+        byte[] key = new byte[32];
+        byte[] nonce = new byte[12];
+        byte[] aad = new byte[aadBytes];
+        RandomNumberGenerator.Fill(key);
+        RandomNumberGenerator.Fill(nonce);
+        RandomNumberGenerator.Fill(aad);
+
+        byte[] plaintext = new byte[payloadBytes];
+        RandomNumberGenerator.Fill(plaintext);
+        byte[] ciphertext = new byte[payloadBytes];
+        byte[] tag = new byte[16];
+        byte[] outBuf = new byte[payloadBytes];
+
+        using var cipher = new Aes256GcmCipher(key);
+        cipher.Encrypt(plaintext, aad, nonce, ciphertext, tag);
+
+        if (System.Security.Cryptography.AesGcm.IsSupported)
+        {
+            byte[] bclCt = new byte[payloadBytes];
+            byte[] bclTag = new byte[16];
+            using var bcl = new System.Security.Cryptography.AesGcm(key, 16);
+            bcl.Encrypt(nonce, plaintext, bclCt, bclTag, aad);
+            Assert.Equal(bclCt, ciphertext);
+            Assert.Equal(bclTag, tag);
+        }
+
+        // Warm up both valid and tampered paths
+        Assert.True(cipher.Decrypt(ciphertext, aad, nonce, tag, outBuf));
+        Assert.Equal(plaintext, outBuf);
+
+        byte[] badTag = (byte[])tag.Clone();
+        badTag[7] ^= 0x80;
+        Array.Fill(outBuf, (byte)0x5A);
+        Assert.False(cipher.Decrypt(ciphertext, aad, nonce, badTag, outBuf));
+        Assert.All(outBuf, b => Assert.Equal((byte)0, b));
+
+        // Steady-state zero-allocation check across Encrypt, valid Decrypt, and tampered Decrypt
+        Array.Fill(outBuf, (byte)0xA5);
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        cipher.Encrypt(plaintext, aad, nonce, ciphertext, tag);
+        bool validOk = cipher.Decrypt(ciphertext, aad, nonce, tag, outBuf);
+        bool tamperOk = cipher.Decrypt(ciphertext, aad, nonce, badTag, outBuf);
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.True(validOk);
+        Assert.False(tamperOk);
+        Assert.Equal(0L, allocAfter - allocBefore);
+        Assert.All(outBuf, b => Assert.Equal((byte)0, b));
+
+        // In-place roundtrip
+        byte[] inPlace = (byte[])plaintext.Clone();
+        cipher.Encrypt(inPlace, aad, nonce, inPlace, tag);
+        Assert.Equal(ciphertext, inPlace);
+        Assert.True(cipher.Decrypt(inPlace, aad, nonce, tag, inPlace));
+        Assert.Equal(plaintext, inPlace);
+    }
+
+    [Fact]
+    public unsafe void AesGcm_Counter32Wraparound_WrapsLow32BitsWithoutCorruptingNonce()
+    {
+        byte[] key = new byte[32];
+        byte[] rk = new byte[Aes256GcmCipher.ExpandedKeyBytes];
+        RandomNumberGenerator.Fill(key);
+        AesGcmKernel.ExpandKey(key, rk);
+
+        byte[] counter = new byte[16];
+        RandomNumberGenerator.Fill(counter.AsSpan(0, 12));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(counter.AsSpan(12, 4), 0xFFFF_FFFCu);
+
+        byte[] src = new byte[144]; // 9 blocks: 0xFFFFFFFC..0xFFFFFFFF, 0x00000000..0x00000004
+        RandomNumberGenerator.Fill(src);
+        byte[] actual = new byte[src.Length];
+        byte[] expected = new byte[src.Length];
+
+        byte[] ctrWork = (byte[])counter.Clone();
+        fixed (byte* pRk = rk, pSrc = src, pDst = actual)
+        {
+            AesGcmKernel.GctrCryptDirect((System.Runtime.Intrinsics.Vector128<byte>*)pRk, ctrWork, pSrc, pDst, src.Length);
+        }
+        Assert.Equal(0x0000_0005u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(ctrWork.AsSpan(12, 4)));
+        Assert.Equal(counter.AsSpan(0, 12).ToArray(), ctrWork.AsSpan(0, 12).ToArray());
+
+        // Block-by-block oracle verifying strictly inc32(J) modulo 2^32
+        Span<byte> blkCtr = stackalloc byte[16];
+        Span<byte> ks = stackalloc byte[16];
+        counter.AsSpan(0, 12).CopyTo(blkCtr);
+        for (int b = 0; b < 9; b++)
+        {
+            uint c = unchecked(0xFFFF_FFFCu + (uint)b);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(blkCtr.Slice(12, 4), c);
+            AesGcmKernel.EncryptSingleBlock(rk, blkCtr, ks);
+            for (int k = 0; k < 16; k++)
+            {
+                expected[b * 16 + k] = (byte)(src[b * 16 + k] ^ ks[k]);
+            }
+        }
+        Assert.Equal(expected, actual);
+    }
+
     private static bool IsZstdCliAvailable()
     {
         try
