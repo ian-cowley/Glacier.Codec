@@ -310,14 +310,19 @@ public unsafe class M3AdversarialChallengeTests
             RandomNumberGenerator.Fill(inPlaceBuffer);
             byte[] original = (byte[])inPlaceBuffer.Clone();
             byte[] tag = new byte[16];
+            byte[] expectedCt = new byte[size];
+            byte[] expectedTag = new byte[16];
 
             if (algorithm == "Aes256Gcm")
             {
                 using var cipher = new Aes256GcmCipher(key);
 
                 // In-place encrypt: plaintext and ciphertext are exact same span
+                cipher.Encrypt(original, aad, nonce, expectedCt, expectedTag);
                 cipher.Encrypt(inPlaceBuffer.AsSpan(), aad, nonce, inPlaceBuffer.AsSpan(), tag);
-                if (size > 0)
+                Assert.True(inPlaceBuffer.AsSpan().SequenceEqual(expectedCt));
+                Assert.True(tag.AsSpan().SequenceEqual(expectedTag));
+                if (size >= 16)
                 {
                     Assert.False(inPlaceBuffer.AsSpan().SequenceEqual(original));
                 }
@@ -344,8 +349,11 @@ public unsafe class M3AdversarialChallengeTests
             {
                 using var cipher = new ChaCha20Poly1305Cipher(key);
 
+                cipher.Encrypt(original, aad, nonce, expectedCt, expectedTag);
                 cipher.Encrypt(inPlaceBuffer.AsSpan(), aad, nonce, inPlaceBuffer.AsSpan(), tag);
-                if (size > 0)
+                Assert.True(inPlaceBuffer.AsSpan().SequenceEqual(expectedCt));
+                Assert.True(tag.AsSpan().SequenceEqual(expectedTag));
+                if (size >= 16)
                 {
                     Assert.False(inPlaceBuffer.AsSpan().SequenceEqual(original));
                 }
