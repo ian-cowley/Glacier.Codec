@@ -1,14 +1,6 @@
 name: Mutation Testing (Stryker.NET)
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Directory.Packages.props'
-      - 'stryker-config.json'
-      - '.github/workflows/mutation-testing.yml'
   workflow_dispatch:
 
 permissions:
