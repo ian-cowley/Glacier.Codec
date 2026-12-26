@@ -9,8 +9,6 @@ on:
       - 'Directory.Packages.props'
       - 'stryker-config.json'
       - '.github/workflows/mutation-testing.yml'
-  schedule:
-    - cron: '13 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -39,7 +37,7 @@ jobs:
       - name: Install Stryker.NET
         run: dotnet tool install --tool-path .tools dotnet-stryker --version 5.2.0
 
-      - name: Run Stryker.NET (Differential on PR, Full Tier-0 on Config/Nightly)
+      - name: Run Stryker.NET (Differential on PR, Full Tier-0 on Config/Manual)
         working-directory: tests/Glacier.Codec.Tests
         run: |
           set -euo pipefail
