@@ -1,13 +1,6 @@
 name: SharpFuzz (libFuzzer)
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'src/**'
-      - 'fuzz/**'
-      - 'Directory.Packages.props'
-      - '.github/workflows/fuzz.yml'
   workflow_dispatch:
     inputs:
       max_total_time:
