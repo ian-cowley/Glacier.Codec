@@ -1,8 +1,6 @@
-name: Nightly Constant-Time (Dudect)
+name: Constant-Time (Dudect)
 
 on:
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:

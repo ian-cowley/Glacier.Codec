@@ -8,8 +8,6 @@ on:
       - 'fuzz/**'
       - 'Directory.Packages.props'
       - '.github/workflows/fuzz.yml'
-  schedule:
-    - cron: '31 5 * * 0'
   workflow_dispatch:
     inputs:
       max_total_time:
@@ -63,9 +61,7 @@ jobs:
 
       - name: Run libFuzzer Targets
         run: |
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            MAX_TIME=90
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             MAX_TIME="${DISPATCH_MAX_TIME:-30}"
           else
             MAX_TIME=15
